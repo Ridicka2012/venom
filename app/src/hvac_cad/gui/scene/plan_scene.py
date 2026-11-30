@@ -1,0 +1,2321 @@
+"""QGraphicsScene managing underlay plan, scale calibration, smart routing, and Drag-and-Drop."""
+from __future__ import annotations
+import json
+import math
+from collections import deque
+from dataclasses import dataclass
+from enum import StrEnum
+from PySide6.QtCore import QPointF, Qt, Signal
+from PySide6.QtGui import QColor, QKeyEvent, QPen, QPixmap
+from PySide6.QtWidgets import (
+    QGraphicsLineItem,
+    QGraphicsPathItem,
+    QGraphicsPixmapItem,
+    QGraphicsScene,
+    QGraphicsSceneDragDropEvent,
+    QGraphicsSceneMouseEvent,
+)
+from hvac_cad.config import (
+    DEFAULT_ELBOW_RADIUS_RATIO,
+    DEFAULT_STEEL_ROUGHNESS_MM,
+    EXHAUST_COLOR_HEX,
+    STANDARD_ROUND_DIAMETERS_MM,
+    SUPPLY_COLOR_HEX,
+)
+from hvac_cad.db.catalog_repo import CatalogRepository
+from hvac_cad.domain.arktos_data import (
+    cross_dimensions_mm,
+    elbow_length_mm,
+    reducer_length_mm,
+    tee_dimensions_mm,
+)
+from hvac_cad.domain.catalog_models import SilencerCatalogItem
+from hvac_cad.domain.enums import (
+    BOX_NODE_TYPES,
+    UNIT_NODE_TYPES,
+    DuctRenderMode,
+    FittingKind,
+    NodeType,
+    SystemType,
+    UnitPort,
+)
+from hvac_cad.domain.project_models import (
+    DuctSegment,
+    NetworkNode,
+    UnderlayPlan,
+    VentSystem,
+    apply_box_defaults,
+)
+from hvac_cad.gui.scene.box_geometry import (
+    BOX_TITLES,
+    OPEN_PORTS,
+    PORT_TITLES,
+    attach_point,
+    box_ports,
+    box_rect,
+    box_size,
+    collector_attach,
+    nearest_port,
+    point_in_box,
+    segment_end_points,
+)
+from hvac_cad.gui.scene.geometry import (
+    calc_segment_length_mm,
+    is_angle_multiple,
+    snap_ortho_angle,
+    snap_to_grid,
+)
+from hvac_cad.gui.scene.items import DuctGraphicsItem, NodeGraphicsItem, build_calibration_marker_path
+from hvac_cad.gui.scene.reducer_geometry import (
+    ReducerGeometry,
+    build_reducer_geometry,
+    reducer_small_shift,
+)
+from hvac_cad.gui.scene.smart_routing import (
+    REDUCER_GAP_MM,
+    detect_turn_angle_deg,
+    plan_smart_extension,
+    project_point_onto_segment,
+    resolve_reducer_fitting,
+)
+HVAC_MIME_TYPE = "application/x-hvac-catalog-item"
+ERV_COLOR_HEX = "#3A3A3A"  # ПВУ принадлежит сразу двум системам, поэтому нейтральный цвет
+BOX_CLICK_MARGIN_MM = 120.0  # насколько далеко от края клик ещё считается кликом по боксу
+TEE_BRANCH_LENGTH_MM = 300.0  # длина бокового патрубка тройника/крестовины, поставленных из библиотеки
+FAN_INLINE_HALF_MM = 150.0  # сколько места вентилятору на трубе в каждую сторону
+FITTING_END_GAP_MM = 50.0  # зазор между краем тройника/крестовины и свободным концом трубы
+class ToolMode(StrEnum):
+    SELECT = "select"
+    CALIBRATE = "calibrate"
+    DRAW_SUPPLY = "draw_supply"
+    DRAW_EXHAUST = "draw_exhaust"
+@dataclass(slots=True)
+class _Target:
+    """Куда пользователь хочет провести трубу."""
+    x: float
+    y: float
+    node: NetworkNode | None = None
+    port: UnitPort | None = None
+    is_box: bool = False
+    error: str = ""
+class PlanScene(QGraphicsScene):
+    """2D engineering canvas in real-world millimeter coordinates (1 scene unit = 1 mm)."""
+    cursor_moved_mm = Signal(float, float)
+    calibration_picked = Signal(tuple, tuple)
+    network_changed = Signal()
+    status_hint = Signal(str)
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self.tool_mode: ToolMode = ToolMode.SELECT
+        self.render_mode: DuctRenderMode = DuctRenderMode.DOUBLE_LINE
+        self.active_diameter_mm: int = 160
+        self.active_drop_system: SystemType = SystemType.SUPPLY
+        self.snap_grid_enabled: bool = True
+        self.grid_step_mm: float = 250.0
+        # Оставлено для совместимости с main_window: углы 0/45/90 теперь действуют всегда.
+        self.ortho_snap_enabled: bool = True
+        self.node_snap_radius_mm: float = 250.0
+        self.catalog_repo: CatalogRepository | None = None
+        # Underlay state
+        self._underlay_plan: UnderlayPlan | None = None
+        self._underlay_item: QGraphicsPixmapItem | None = None
+        # Systems & scene items
+        self._systems_by_type: dict[SystemType, VentSystem] = {}
+        self._systems_by_id: dict[int, VentSystem] = {}
+        self._node_items: dict[int, NodeGraphicsItem] = {}
+        self._duct_items: dict[int, DuctGraphicsItem] = {}
+        # Кэш записей справочника глушителей (сбрасывается при изменении топологии)
+        self._silencer_cache: dict[int, SilencerCatalogItem | None] = {}
+        # Кэш геометрии переходов между диаметрами (сбрасывается при изменении топологии)
+        self._reducer_cache: dict[tuple, ReducerGeometry | None] = {}
+        # Какой сдвиг трассы за переходом Тип 2 уже применён (узел перехода -> вектор)
+        self._applied_shift: dict[int, tuple[float, float]] = {}
+        self._shift_syncing: bool = False
+        # Топология (для отводов, тройников и стрелок потока)
+        self.topology_version: int = 0
+        self._incident_index: dict[int, list[DuctGraphicsItem]] | None = None
+        self._flow_cache: dict[int, int] | None = None
+        self._bulk_loading: bool = False
+        # Interactive calibration state
+        self._calib_p1_scene: QPointF | None = None
+        self._calib_overlay: QGraphicsPathItem | None = None
+        # Interactive smart duct drawing state
+        self._draw_start_node: NetworkNode | None = None
+        self._draw_start_port: UnitPort | None = None  # патрубок, если трасса начата от установки
+        self._draw_prev_node: NetworkNode | None = None
+        self._draw_prev_diameter_mm: int | None = None
+        self._preview_line: QGraphicsLineItem | None = None
+        # Persistence callbacks injected by MainWindow
+        self.on_create_node = None
+        self.on_update_node = None
+        self.on_delete_node = None
+        self.on_create_segment = None
+        self.on_delete_segment = None
+        self.on_update_system = None
+        self.network_changed.connect(self.bump_topology)
+    # ------------------------------------------------------------------ topology
+    def bump_topology(self) -> None:
+        """Топология сети изменилась: пересчитать форму всех воздуховодов."""
+        if self._bulk_loading:
+            return
+        self._silencer_cache.clear()
+        self._reducer_cache.clear()
+        self.topology_version += 1
+        self._incident_index = None
+        self._flow_cache = None
+        # Сдвиг трассы за переходами Тип 2 (может переместить узлы)
+        if self._sync_reducer_shifts():
+            self._reducer_cache.clear()
+            self.topology_version += 1
+            self._incident_index = None
+            self._flow_cache = None
+        ducts = list(self._duct_items.values())
+        for it in ducts:
+            it.prepareGeometryChange()
+        self.topology_version += 1
+        self._incident_index = None
+        self._flow_cache = None
+        for nit in self._node_items.values():
+            nit.refresh_silencer_geometry()
+        for nit in self._node_items.values():
+            nit.refresh_reducer_geometry()
+        for it in ducts:
+            it.refresh_label_text()
+            it.update()
+        for nit in self._node_items.values():
+            nit.update()
+    def incident_ducts(self, node_id: int | None) -> list[DuctGraphicsItem]:
+        """Все участки, подходящие к узлу."""
+        if self._incident_index is None:
+            idx: dict[int, list[DuctGraphicsItem]] = {}
+            for it in self._duct_items.values():
+                idx.setdefault(it.segment.start_node_id, []).append(it)
+                idx.setdefault(it.segment.end_node_id, []).append(it)
+            self._incident_index = idx
+        if node_id is None:
+            return []
+        return self._incident_index.get(node_id, [])
+    def _build_outward_cache(self) -> dict[int, int]:
+        """Для каждого участка: +1, если от вентилятора (или установки) он идёт start->end, иначе -1."""
+        index = self._incident_index
+        if index is None:
+            self.incident_ducts(None)
+            index = self._incident_index or {}
+        roots = [
+            nid for nid, it in self._node_items.items()
+            if it.node.node_type == NodeType.FAN or it.node.node_type in UNIT_NODE_TYPES
+        ]
+        out: dict[int, int] = {}
+        visited: set[int] = set(roots)
+        queue: deque[int] = deque(roots)
+        while queue:
+            nid = queue.popleft()
+            for it in index.get(nid, []):
+                seg = it.segment
+                if seg.id is None or seg.id in out:
+                    continue
+                if seg.start_node_id == nid:
+                    out[seg.id] = 1
+                    other = seg.end_node_id
+                else:
+                    out[seg.id] = -1
+                    other = seg.start_node_id
+                if other not in visited:
+                    visited.add(other)
+                    queue.append(other)
+        self._flip_free_fan_sides(roots, index, out)
+        return out
+    def _fan_side_info(
+        self,
+        fan_id: int,
+        first: DuctGraphicsItem,
+        index: dict[int, list[DuctGraphicsItem]],
+    ) -> tuple[set[int], bool]:
+        """Участки одной стороны от вентилятора и есть ли на этой стороне воздухораспределители."""
+        seg_ids: set[int] = set()
+        has_terminal = False
+        seg0 = first.segment
+        if seg0.id is not None:
+            seg_ids.add(seg0.id)
+        far = seg0.end_node_id if seg0.start_node_id == fan_id else seg0.start_node_id
+        seen: set[int] = {fan_id, far}
+        queue: deque[int] = deque([far])
+        while queue:
+            nid = queue.popleft()
+            nit = self._node_items.get(nid)
+            if nit is not None and nit.node.node_type == NodeType.TERMINAL:
+                has_terminal = True
+            for it in index.get(nid, []):
+                seg = it.segment
+                if seg.id is not None:
+                    seg_ids.add(seg.id)
+                other = seg.end_node_id if seg.start_node_id == nid else seg.start_node_id
+                if other not in seen:
+                    seen.add(other)
+                    queue.append(other)
+        return seg_ids, has_terminal
+    def _flip_free_fan_sides(
+        self,
+        roots: list[int],
+        index: dict[int, list[DuctGraphicsItem]],
+        out: dict[int, int],
+    ) -> None:
+        """Вентилятор посреди трассы: воздух должен идти через него в одну сторону.
+        Если воздухораспределители только с одной стороны — сторона без них (забор или выброс)
+        получает обратное направление потока. Если неясно (их нет или они с обеих сторон) —
+        воздух идёт по ходу трубы: от её начала к концу."""
+        for nid in roots:
+            nit = self._node_items.get(nid)
+            if nit is None or nit.node.node_type != NodeType.FAN:
+                continue
+            ducts = index.get(nid, [])
+            if len(ducts) != 2:
+                continue
+            side_a = self._fan_side_info(nid, ducts[0], index)
+            side_b = self._fan_side_info(nid, ducts[1], index)
+            if side_a[1] != side_b[1]:
+                free_ids = side_a[0] if not side_a[1] else side_b[0]
+            else:
+                # Какая из двух труб «входящая»: вентилятор — конец её участка
+                first_in = ducts[0].segment.end_node_id == nid
+                second_in = ducts[1].segment.end_node_id == nid
+                if first_in == second_in:
+                    id0 = ducts[0].segment.id or 0
+                    id1 = ducts[1].segment.id or 0
+                    first_in = id0 <= id1
+                in_ids = side_a[0] if first_in else side_b[0]
+                out_ids = side_b[0] if first_in else side_a[0]
+                sys_obj = self._systems_by_id.get(nit.node.system_id)
+                is_exhaust = sys_obj is not None and sys_obj.system_type == SystemType.EXHAUST
+                # Приток: по умолчанию все трубы «от вентилятора» — разворачиваем входящую сторону.
+                # Вытяжка: по умолчанию все «к вентилятору» — разворачиваем выходящую сторону.
+                free_ids = out_ids if is_exhaust else in_ids
+            for sid in free_ids:
+                if sid in out:
+                    out[sid] = -out[sid]
+    def flow_sign(self, segment: DuctSegment) -> int:
+        """Направление потока по участку: +1 — от start к end, -1 — от end к start."""
+        if self._flow_cache is None:
+            self._flow_cache = self._build_outward_cache()
+        outward = self._flow_cache.get(segment.id, 1) if segment.id is not None else 1
+        sys_obj = self._systems_by_id.get(segment.system_id)
+        if sys_obj is not None and sys_obj.system_type == SystemType.EXHAUST:
+            return -outward
+        return outward
+    # ------------------------------------------------------------------ переходы между диаметрами
+    @staticmethod
+    def _visual_dir(d_item: DuctGraphicsItem, node_id: int | None) -> tuple[float, float] | None:
+        """Единичный вектор от узла вдоль трубы по её реально нарисованным концам (с учётом сдвига)."""
+        (ax, ay), (bx, by) = d_item.end_points()
+        if d_item.segment.start_node_id == node_id:
+            near, far = (ax, ay), (bx, by)
+        else:
+            near, far = (bx, by), (ax, ay)
+        dx = far[0] - near[0]
+        dy = far[1] - near[1]
+        ln = math.hypot(dx, dy)
+        if ln < 1e-6:
+            return None
+        return (dx / ln, dy / ln)
+    def reducer_geometry(self, node: NetworkNode, single_line: bool = False) -> ReducerGeometry | None:
+        """Геометрия перехода (трапеции) для узла REDUCER; None, если построить нельзя."""
+        if node.node_type != NodeType.REDUCER or node.id is None:
+            return None
+        key = (node.id, single_line, str(node.reducer_type), str(node.reducer_flat_side))
+        if key in self._reducer_cache:
+            return self._reducer_cache[key]
+        neighbours: list[tuple[tuple[float, float], float]] = []
+        for it in self.incident_ducts(node.id):
+            direction = self._visual_dir(it, node.id)
+            if direction is None:
+                continue
+            neighbours.append((direction, float(it.segment.diameter_mm)))
+        geo = build_reducer_geometry(node, neighbours, single_line)
+        self._reducer_cache[key] = geo
+        return geo
+    # ------------------------------------------------------------------ сдвиг трассы за переходом Тип 2
+    def _sync_reducer_shifts(self) -> bool:
+        """Привести положение трассы за малым концом перехода к выбранному типу и стороне.
+        Возвращает True, если какие-то узлы были перемещены."""
+        if self._shift_syncing or not self._duct_items:
+            return False
+        self._shift_syncing = True
+        moved_any = False
+        try:
+            for _ in range(8):
+                moved = False
+                nodes = sorted(
+                    (it.node for it in self._node_items.values()
+                     if it.node.node_type == NodeType.REDUCER and it.node.id is not None),
+                    key=lambda n: n.id or 0,
+                )
+                for node in nodes:
+                    if self._sync_one_reducer(node):
+                        moved = True
+                if not moved:
+                    break
+                moved_any = True
+        finally:
+            self._shift_syncing = False
+        return moved_any
+    def _sync_one_reducer(self, node: NetworkNode) -> bool:
+        """Сдвинуть дальнюю часть трассы у одного перехода. True — что-то переместили."""
+        ducts = self.incident_ducts(node.id)
+        if len(ducts) != 2:
+            return False
+        d1, d2 = ducts
+        dia1 = float(d1.segment.diameter_mm)
+        dia2 = float(d2.segment.diameter_mm)
+        if abs(dia1 - dia2) < 0.5:
+            return False
+        if dia1 > dia2:
+            big, small, big_d, small_d = d1, d2, dia1, dia2
+        else:
+            big, small, big_d, small_d = d2, d1, dia2, dia1
+        to_big = self._visual_dir(big, node.id)
+        if to_big is None:
+            return False
+        axis = (-to_big[0], -to_big[1])  # от большого диаметра к малому
+        far_id = self._far_node(small, node).id
+        far_item = self._node_items.get(far_id) if far_id is not None else None
+        if far_item is None:
+            return False
+        far = far_item.node
+        if far.node_type in BOX_NODE_TYPES:
+            return False
+        vx = far.x_mm - node.x_mm
+        vy = far.y_mm - node.y_mm
+        dist = math.hypot(vx, vy)
+        if dist < 1.0:
+            return False
+        along = vx * axis[0] + vy * axis[1]
+        if along / dist < 0.85:
+            return False  # за переходом труба поворачивает: сдвигать нечего
+        px = vx - along * axis[0]
+        py = vy - along * axis[1]
+        perp = math.hypot(px, py)
+        if perp > big_d / 2.0 + 5.0:
+            return False
+        # Сдвиг, который уже есть, должен быть либо нулевым, либо нашим (иначе это чужая геометрия)
+        expected = (big_d - small_d) / 2.0
+        known = self._applied_shift.get(node.id or 0)
+        ok = perp < 0.5 or abs(perp - expected) < 1.0
+        if not ok and known is not None and math.hypot(px - known[0], py - known[1]) < 0.5:
+            ok = True
+        if not ok:
+            return False
+        rt = getattr(node.reducer_type, "value", node.reducer_type)
+        is_side = str(rt).lower() == "side"
+        sx, sy = reducer_small_shift(axis, big_d, small_d, is_side, node.reducer_flat_side)
+        dx = sx - px
+        dy = sy - py
+        if math.hypot(dx, dy) < 0.5:
+            self._applied_shift[node.id or 0] = (sx, sy)
+            return False
+        comp = self._far_component(node, small, far)
+        if not comp:
+            return False
+        self._move_far_nodes(comp, dx, dy)
+        self._applied_shift[node.id or 0] = (sx, sy)
+        return True
+    def _far_component(
+        self,
+        root: NetworkNode,
+        via: DuctGraphicsItem,
+        first: NetworkNode,
+    ) -> list[NetworkNode] | None:
+        """Узлы всей трассы за переходом (кроме оборудования). None — если трасса замкнута на переход."""
+        seen: set[int] = {root.id or 0, first.id or 0}
+        result: list[NetworkNode] = [first]
+        queue: deque[NetworkNode] = deque([first])
+        while queue:
+            cur = queue.popleft()
+            for it in self.incident_ducts(cur.id):
+                if it is via:
+                    continue
+                other_id = it.segment.end_node_id if it.segment.start_node_id == cur.id else it.segment.start_node_id
+                if other_id == root.id:
+                    return None
+                if other_id in seen:
+                    continue
+                other_item = self._node_items.get(other_id)
+                if other_item is None:
+                    continue
+                other = other_item.node
+                if other.node_type in BOX_NODE_TYPES:
+                    continue  # оборудование не двигаем
+                seen.add(other_id)
+                result.append(other)
+                queue.append(other)
+        return result
+    def _rebuild_node_item(self, node: NetworkNode) -> None:
+        """Пересоздать значок узла на новом месте."""
+        if node.id is None:
+            return
+        old = self._node_items.pop(node.id, None)
+        if old is not None:
+            self.removeItem(old)
+        sys_obj = self._systems_by_id.get(node.system_id)
+        color = sys_obj.color_hex if sys_obj is not None else SUPPLY_COLOR_HEX
+        self._add_node_item(node, color)
+    def _move_far_nodes(self, nodes: list[NetworkNode], dx: float, dy: float) -> None:
+        """Сместить узлы на (dx, dy) мм и сохранить их."""
+        for it in self._duct_items.values():
+            it.prepareGeometryChange()
+        ids: set[int] = set()
+        for n in nodes:
+            n.x_mm = round(n.x_mm + dx, 2)
+            n.y_mm = round(n.y_mm + dy, 2)
+            if n.id is not None:
+                ids.add(n.id)
+            if self.on_update_node:
+                self.on_update_node(n)
+            self._rebuild_node_item(n)
+        self.topology_version += 1
+        for d in self._duct_items.values():
+            if d.segment.start_node_id in ids or d.segment.end_node_id in ids:
+                d.update_geometry()
+    # ------------------------------------------------------------------ смена диаметра участка
+    @staticmethod
+    def _far_node(d_item: DuctGraphicsItem, node: NetworkNode) -> NetworkNode:
+        """Узел на противоположном конце участка."""
+        return d_item.end_node if d_item.segment.start_node_id == node.id else d_item.start_node
+    def _is_straight_joint(self, node: NetworkNode, d1: DuctGraphicsItem, d2: DuctGraphicsItem) -> bool:
+        """Две трубы входят в узел с противоположных сторон (на одной прямой)."""
+        f1 = self._far_node(d1, node)
+        f2 = self._far_node(d2, node)
+        v1x, v1y = f1.x_mm - node.x_mm, f1.y_mm - node.y_mm
+        v2x, v2y = f2.x_mm - node.x_mm, f2.y_mm - node.y_mm
+        n1 = math.hypot(v1x, v1y)
+        n2 = math.hypot(v2x, v2y)
+        if n1 < 1e-6 or n2 < 1e-6:
+            return False
+        return (v1x * v2x + v1y * v2y) / (n1 * n2) <= -0.94
+    @staticmethod
+    def _fitting_dims_mm(node_type: NodeType, d_main: float, d_branch: float) -> tuple[float, float]:
+        """(L, H) тройника или крестовины по таблицам Арктос; вне таблицы — расчётные значения."""
+        try:
+            if node_type == NodeType.CROSS:
+                res = cross_dimensions_mm(int(d_main), int(d_branch))
+            else:
+                res = tee_dimensions_mm(int(d_main), int(d_branch))
+            return (float(res[0]), float(res[1]))
+        except Exception:  # сигнатура или таблица не подошли: берём запас по размерам труб
+            big = max(float(d_main), float(d_branch))
+            return (big + 50.0, big / 2.0 + 30.0)
+    def _fitting_end_margin_mm(self, node: NetworkNode, diameter_mm: float, half_fit_mm: float) -> float:
+        """Сколько трубы нужно оставить от конца участка до центра тройника/крестовины:
+        половина длины самого фитинга плюс свободное место у соседнего узла."""
+        if node.node_type in (NodeType.OPEN_END, NodeType.FAN, NodeType.TERMINAL):
+            return half_fit_mm + FITTING_END_GAP_MM
+        return self._end_margin_mm(node, diameter_mm) + half_fit_mm
+    def _fitting_pipe_info(
+        self,
+        node: NetworkNode,
+        d_item: DuctGraphicsItem,
+    ) -> tuple[bool, float, float] | None:
+        """Для трубы d_item у тройника или крестовины (в узле три и более трубы).
+        Возвращает (это_ответвление, диаметр основной пары, наибольший диаметр труб вне основной пары)
+        или None, если узел не тройник/крестовина или основную пару определить нельзя.
+        Основная пара выбирается так же, как при рисовании: две трубы на одной прямой с наибольшим диаметром."""
+        ducts = self.incident_ducts(node.id)
+        if len(ducts) < 3:
+            return None
+        vecs: list[tuple[float, float]] = []
+        for it in ducts:
+            far = self._far_node(it, node)
+            vx, vy = far.x_mm - node.x_mm, far.y_mm - node.y_mm
+            ln = math.hypot(vx, vy)
+            vecs.append((vx / ln, vy / ln) if ln > 1e-6 else (0.0, 0.0))
+        best: tuple[int, int] | None = None
+        best_key: tuple[float, float, float] | None = None
+        for i in range(len(ducts)):
+            for j in range(i + 1, len(ducts)):
+                dot = vecs[i][0] * vecs[j][0] + vecs[i][1] * vecs[j][1]
+                if dot > -0.94:
+                    continue
+                di = float(ducts[i].segment.diameter_mm)
+                dj = float(ducts[j].segment.diameter_mm)
+                key = (-max(di, dj), float((ducts[i].segment.id or 0) + (ducts[j].segment.id or 0)), dot)
+                if best_key is None or key < best_key:
+                    best_key = key
+                    best = (i, j)
+        if best is None:
+            return None
+        d_main = max(float(ducts[best[0]].segment.diameter_mm), float(ducts[best[1]].segment.diameter_mm))
+        side = [
+            float(ducts[k].segment.diameter_mm)
+            for k in range(len(ducts))
+            if k not in best
+        ]
+        d_side = max(side) if side else d_main
+        in_main = ducts[best[0]] is d_item or ducts[best[1]] is d_item
+        return (not in_main, d_main, d_side)
+    def _plan_diameter_end(self, d_item: DuctGraphicsItem, node: NetworkNode, new_d: int) -> dict:
+        """Что нужно сделать на одном конце участка при смене его диаметра на new_d.
+        kind: none — ничего; insert — вставить переход на трубе рядом с коленом или за габаритом
+        тройника/крестовины; promote — прямой стык становится переходом; keep — переход остаётся
+        (пересчитать); revert — переход больше не нужен (диаметры сравнялись).
+        """
+        plan: dict = {
+            "kind": "none",
+            "node": node,
+            "other_d": new_d,
+            "occupy": 0.0,
+            "offset": 0.0,
+            "fitting": False,
+        }
+        if node.id is None:
+            return plan
+        # Любая труба у тройника или крестовины: переход за габаритом фитинга и за стенкой поперечной трубы
+        if node.node_type in (NodeType.JUNCTION, NodeType.CROSS):
+            info = self._fitting_pipe_info(node, d_item)
+            if info is not None:
+                is_branch, d_main, d_side = info
+                old_d = int(d_item.segment.diameter_mm)
+                plan["other_d"] = old_d
+                if old_d == new_d:
+                    return plan
+                rlen = float(reducer_length_mm(old_d, new_d)[0])
+                if is_branch:
+                    # Ответвление: отступ от оси основной трубы — её радиус или высота фитинга
+                    _fit_l, fit_h = self._fitting_dims_mm(node.node_type, d_main, float(old_d))
+                    clear = max(d_main / 2.0, fit_h)
+                else:
+                    # Основной проход: отступ от центра — половина длины фитинга или радиус поперечной трубы
+                    fit_l, _fit_h = self._fitting_dims_mm(node.node_type, d_main, d_side)
+                    clear = max(fit_l / 2.0, d_side / 2.0)
+                offset = clear + REDUCER_GAP_MM + rlen / 2.0
+                plan["kind"] = "insert"
+                plan["offset"] = offset
+                plan["occupy"] = offset + rlen / 2.0
+                plan["fitting"] = True
+                return plan
+        others = [it for it in self.incident_ducts(node.id) if it is not d_item]
+        if len(others) != 1:
+            return plan  # тройник, конец трубы и т.п.
+        other = others[0]
+        od = int(other.segment.diameter_mm)
+        plan["other_d"] = od
+        if node.node_type == NodeType.ELBOW:
+            if od == new_d:
+                return plan
+            rlen = float(reducer_length_mm(od, new_d)[0])
+            far_other = self._far_node(other, node)
+            far_self = self._far_node(d_item, node)
+            angle = detect_turn_angle_deg(
+                (far_other.x_mm, far_other.y_mm),
+                (node.x_mm, node.y_mm),
+                (far_self.x_mm, far_self.y_mm),
+            )
+            trim = 0.0
+            if angle >= 15.0:
+                trim = float(elbow_length_mm(angle, od))
+                if angle < 170.0:
+                    radius = max(od * DEFAULT_ELBOW_RADIUS_RATIO, 60.0)
+                    trim = max(trim, radius * math.tan(math.radians(angle / 2.0)))
+            offset = trim + rlen / 2.0 + REDUCER_GAP_MM
+            plan["kind"] = "insert"
+            plan["offset"] = offset
+            plan["occupy"] = offset + rlen / 2.0
+            return plan
+        # Узел с ровно двумя трубами: свободный конец, переход или «соединение» (после разрезания трубы)
+        if node.node_type in (NodeType.OPEN_END, NodeType.REDUCER, NodeType.JUNCTION):
+            if od == new_d:
+                if node.node_type == NodeType.REDUCER:
+                    plan["kind"] = "revert"
+                return plan
+            if node.node_type == NodeType.REDUCER or self._is_straight_joint(node, d_item, other):
+                rlen = float(reducer_length_mm(od, new_d)[0])
+                plan["kind"] = "keep" if node.node_type == NodeType.REDUCER else "promote"
+                plan["occupy"] = rlen / 2.0
+            return plan
+        return plan
+    def _move_node_to(self, node: NetworkNode, xy: tuple[float, float]) -> None:
+        """Переместить узел в точку xy и сохранить."""
+        node.x_mm = round(xy[0], 2)
+        node.y_mm = round(xy[1], 2)
+        if self.on_update_node:
+            self.on_update_node(node)
+        self._rebuild_node_item(node)
+    def _extend_free_end(
+        self,
+        n_start: NetworkNode,
+        n_end: NetworkNode,
+        a: tuple[float, float],
+        b: tuple[float, float],
+        need_mm: float,
+    ) -> tuple[tuple[float, float], tuple[float, float]] | None:
+        """Удлинить участок за счёт свободного конца (узел OPEN_END, к которому подходит только он).
+        Возвращает новые концы (a, b) или None, если конец занят."""
+        length = math.hypot(b[0] - a[0], b[1] - a[1])
+        if length < 1.0:
+            return None
+        ux, uy = (b[0] - a[0]) / length, (b[1] - a[1]) / length
+        delta = math.ceil((need_mm - length) / 10.0) * 10.0
+        if delta <= 0.0:
+            return (a, b)
+        if n_end.node_type == NodeType.OPEN_END and len(self.incident_ducts(n_end.id)) == 1:
+            nb = (round(b[0] + ux * delta, 2), round(b[1] + uy * delta, 2))
+            self._move_node_to(n_end, nb)
+            return (a, nb)
+        if n_start.node_type == NodeType.OPEN_END and len(self.incident_ducts(n_start.id)) == 1:
+            na = (round(a[0] - ux * delta, 2), round(a[1] - uy * delta, 2))
+            self._move_node_to(n_start, na)
+            return (na, b)
+        return None
+    def _save_node(self, node: NetworkNode) -> None:
+        if self.on_update_node:
+            self.on_update_node(node)
+        if node.id is not None:
+            it = self._node_items.get(node.id)
+            if it is not None:
+                it.refresh_label()
+    def _create_reducer_node(
+        self,
+        system_id: int,
+        xy: tuple[float, float],
+        d1: int,
+        d2: int,
+        color_hex: str,
+    ) -> NetworkNode:
+        fit = resolve_reducer_fitting(d1, d2, self.catalog_repo)
+        node = NetworkNode(
+            system_id=system_id,
+            node_type=NodeType.REDUCER,
+            x_mm=xy[0],
+            y_mm=xy[1],
+            fitting_catalog_id=fit.id if fit else None,
+        )
+        if self.on_create_node:
+            self.on_create_node(node)
+        self._add_node_item(node, color_hex)
+        return node
+    def change_segment_diameter(
+        self,
+        d_item: DuctGraphicsItem,
+        new_d: int,
+    ) -> tuple[str, DuctGraphicsItem | None]:
+        """Сменить диаметр участка и поставить переходы на его концах.
+        Возвращает (сообщение об ошибке или "", участок, который теперь нужно показывать в панели).
+        При ошибке ничего не меняется.
+        """
+        old = d_item.segment
+        new_d = int(new_d)
+        if int(old.diameter_mm) == new_d:
+            return ("", d_item)
+        n_start, n_end = d_item.start_node, d_item.end_node
+        if NodeType.SILENCER in (n_start.node_type, n_end.node_type):
+            return (
+                "Участок примыкает к глушителю, поэтому его диаметр менять нельзя.\n"
+                "Удалите глушитель и поставьте нужный по диаметру.",
+                None,
+            )
+        a, b = d_item.end_points()
+        length = math.hypot(b[0] - a[0], b[1] - a[1])
+        plan_s = self._plan_diameter_end(d_item, n_start, new_d)
+        plan_e = self._plan_diameter_end(d_item, n_end, new_d)
+        occupy = float(plan_s["occupy"]) + float(plan_e["occupy"])
+        extended = False
+        if occupy > 0.0 and length < occupy + 50.0:
+            need = occupy + 50.0
+            near_fitting = bool(plan_s.get("fitting")) or bool(plan_e.get("fitting"))
+            ext = None
+            if near_fitting:
+                # Труба у тройника/крестовины: если другой конец свободный — удлиняем участок
+                ext = self._extend_free_end(n_start, n_end, a, b, need)
+            if ext is None:
+                if near_fitting:
+                    return (
+                        "Участок у тройника или крестовины слишком короткий для перехода: нужно не менее "
+                        f"{need:.0f} мм, а есть {length:.0f} мм.\n"
+                        "Другой конец участка занят, поэтому удлинить его автоматически нельзя.\n"
+                        "Удлините участок вручную или оставьте прежний диаметр.",
+                        None,
+                    )
+                return (
+                    "Участок слишком короткий для переходов: нужно не менее "
+                    f"{need:.0f} мм, а есть {length:.0f} мм.\n"
+                    "Удлините участок или оставьте прежний диаметр.",
+                    None,
+                )
+            a, b = ext
+            length = math.hypot(b[0] - a[0], b[1] - a[1])
+            extended = True
+        sys_obj = self._systems_by_id.get(old.system_id)
+        color = sys_obj.color_hex if sys_obj is not None else SUPPLY_COLOR_HEX
+        reducers_count = 0
+        # Узлы на концах, которые сами становятся переходом или перестают им быть
+        for pl in (plan_s, plan_e):
+            node: NetworkNode = pl["node"]
+            kind = pl["kind"]
+            if kind in ("promote", "keep"):
+                fit = resolve_reducer_fitting(int(pl["other_d"]), new_d, self.catalog_repo)
+                node.node_type = NodeType.REDUCER
+                node.fitting_catalog_id = fit.id if fit else None
+                self._save_node(node)
+                if kind == "promote":
+                    reducers_count += 1
+            elif kind == "revert":
+                node.node_type = NodeType.OPEN_END
+                node.fitting_catalog_id = None
+                self._save_node(node)
+        insert_s = plan_s["kind"] == "insert"
+        insert_e = plan_e["kind"] == "insert"
+        if not insert_s and not insert_e:
+            # Переходы на трубе не нужны: просто новый диаметр
+            old.diameter_mm = new_d
+            if self.on_create_segment:
+                self.on_create_segment(old)
+            d_item.update_geometry()
+            self.network_changed.emit()
+            if reducers_count:
+                self.status_hint.emit(f"Диаметр изменён на Ø{new_d}, на стыке поставлен переход.")
+            else:
+                self.status_hint.emit(f"Диаметр участка изменён на Ø{new_d}.")
+            return ("", d_item)
+        # Нужно разрезать трубу: вставляем переходы рядом с коленами или за габаритом тройника/крестовины
+        ux, uy = (b[0] - a[0]) / length, (b[1] - a[1]) / length
+        nodes_seq: list[NetworkNode] = [n_start]
+        points: list[tuple[float, float]] = [a]
+        if insert_s:
+            off = float(plan_s["offset"])
+            pos = (round(a[0] + ux * off, 2), round(a[1] + uy * off, 2))
+            r_s = self._create_reducer_node(old.system_id, pos, int(plan_s["other_d"]), new_d, color)
+            nodes_seq.append(r_s)
+            points.append(pos)
+            reducers_count += 1
+        if insert_e:
+            off = float(plan_e["offset"])
+            pos = (round(b[0] - ux * off, 2), round(b[1] - uy * off, 2))
+            r_e = self._create_reducer_node(old.system_id, pos, int(plan_e["other_d"]), new_d, color)
+            nodes_seq.append(r_e)
+            points.append(pos)
+            reducers_count += 1
+        nodes_seq.append(n_end)
+        points.append(b)
+        pair_count = len(nodes_seq) - 1
+        diameters: list[int] = []
+        for i in range(pair_count):
+            if i == 0 and insert_s:
+                diameters.append(int(plan_s["other_d"]))
+            elif i == pair_count - 1 and insert_e:
+                diameters.append(int(plan_e["other_d"]))
+            else:
+                diameters.append(new_d)
+        # Убрать старую трубу
+        self.removeItem(d_item)
+        if old.id is not None:
+            self._duct_items.pop(old.id, None)
+            if self.on_delete_segment:
+                self.on_delete_segment(old.id)
+        middle_seg: DuctSegment | None = None
+        for i in range(pair_count):
+            s_n, e_n = nodes_seq[i], nodes_seq[i + 1]
+            p1, p2 = points[i], points[i + 1]
+            is_middle = diameters[i] == new_d
+            seg = DuctSegment(
+                system_id=old.system_id,
+                start_node_id=s_n.id or 0,
+                end_node_id=e_n.id or 0,
+                duct_catalog_id=old.duct_catalog_id,
+                diameter_mm=diameters[i],
+                length_mm=round(max(calc_segment_length_mm(p1, p2), 10.0), 1),
+                roughness_mm=old.roughness_mm,
+                flow_m3h=old.flow_m3h,
+                zeta_extra=old.zeta_extra if is_middle else 0.0,
+                start_port=old.start_port if i == 0 else None,
+                end_port=old.end_port if i == pair_count - 1 else None,
+            )
+            if is_middle and middle_seg is None:
+                middle_seg = seg
+            if self.on_create_segment:
+                self.on_create_segment(seg)
+            self._add_duct_item(seg, s_n, e_n, color)
+        self.network_changed.emit()
+        msg = f"Диаметр изменён на Ø{new_d}, поставлено переходов: {reducers_count}."
+        if extended:
+            msg += f" Участок удлинён до {length:.0f} мм."
+        self.status_hint.emit(msg)
+        new_item = self._duct_items.get(middle_seg.id) if middle_seg is not None and middle_seg.id is not None else None
+        return ("", new_item)
+    # ------------------------------------------------------------------ общие помощники для вставки в трубу
+    def _duct_under_point(self, px: float, py: float) -> DuctGraphicsItem | None:
+        """Труба, рядом с которой отпустили элемент (самая близкая)."""
+        best: DuctGraphicsItem | None = None
+        best_dist = 0.0
+        for d_item in self._duct_items.values():
+            (ax, ay), (bx, by) = d_item.end_points()
+            vx, vy = bx - ax, by - ay
+            l2 = vx * vx + vy * vy
+            if l2 < 1.0:
+                continue
+            t = max(0.0, min(1.0, ((px - ax) * vx + (py - ay) * vy) / l2))
+            dist = math.hypot(px - (ax + t * vx), py - (ay + t * vy))
+            reach = max(150.0, d_item.segment.diameter_mm / 2.0 + 100.0)
+            if dist <= reach and (best is None or dist < best_dist):
+                best = d_item
+                best_dist = dist
+        return best
+    def _split_blocked(self, d_item: DuctGraphicsItem, proj: tuple[float, float]) -> bool:
+        """Нельзя резать трубу в точке proj: рядом глушитель, переход или бокс."""
+        a, b = d_item.end_points()
+        for end_node, end_pt in ((d_item.start_node, a), (d_item.end_node, b)):
+            if end_node.node_type == NodeType.SILENCER:
+                half = self.silencer_dims(end_node)[0] / 2.0
+                if math.hypot(proj[0] - end_node.x_mm, proj[1] - end_node.y_mm) < half + 150.0:
+                    return True
+            elif end_node.node_type == NodeType.REDUCER:
+                rgeo = self.reducer_geometry(end_node)
+                half = rgeo.length_mm / 2.0 if rgeo is not None else 0.0
+                if math.hypot(proj[0] - end_node.x_mm, proj[1] - end_node.y_mm) < half + 150.0:
+                    return True
+            elif end_node.node_type in BOX_NODE_TYPES:
+                if math.hypot(proj[0] - end_pt[0], proj[1] - end_pt[1]) < 200.0:
+                    return True
+        return False
+    def _split_duct_at_node(
+        self,
+        d_item: DuctGraphicsItem,
+        node: NetworkNode,
+        split_xy: tuple[float, float],
+        color_hex: str,
+    ) -> tuple[DuctGraphicsItem | None, DuctGraphicsItem | None]:
+        """Разрезать трубу узлом node (он уже создан и добавлен на сцену). Возвращает два новых участка."""
+        old = d_item.segment
+        n_start = d_item.start_node
+        n_end = d_item.end_node
+        a, b = d_item.end_points()
+        self.removeItem(d_item)
+        if old.id is not None:
+            self._duct_items.pop(old.id, None)
+            if self.on_delete_segment:
+                self.on_delete_segment(old.id)
+        len1 = calc_segment_length_mm(a, split_xy)
+        len2 = calc_segment_length_mm(split_xy, b)
+        seg_a = DuctSegment(
+            system_id=old.system_id,
+            start_node_id=n_start.id or 0,
+            end_node_id=node.id or 0,
+            duct_catalog_id=old.duct_catalog_id,
+            diameter_mm=old.diameter_mm,
+            length_mm=round(max(len1, 10.0), 1),
+            roughness_mm=old.roughness_mm,
+            flow_m3h=old.flow_m3h,
+            zeta_extra=old.zeta_extra,
+            start_port=old.start_port,
+        )
+        seg_b = DuctSegment(
+            system_id=old.system_id,
+            start_node_id=node.id or 0,
+            end_node_id=n_end.id or 0,
+            duct_catalog_id=old.duct_catalog_id,
+            diameter_mm=old.diameter_mm,
+            length_mm=round(max(len2, 10.0), 1),
+            roughness_mm=old.roughness_mm,
+            flow_m3h=old.flow_m3h,
+            end_port=old.end_port,
+        )
+        for seg, s_n, e_n in ((seg_a, n_start, node), (seg_b, node, n_end)):
+            if self.on_create_segment:
+                self.on_create_segment(seg)
+            self._add_duct_item(seg, s_n, e_n, color_hex)
+        item_a = self._duct_items.get(seg_a.id) if seg_a.id is not None else None
+        item_b = self._duct_items.get(seg_b.id) if seg_b.id is not None else None
+        return (item_a, item_b)
+    def _remove_node_only(self, node: NetworkNode) -> None:
+        """Убрать узел, к которому не подходит ни одна труба."""
+        if node.id is None:
+            return
+        it = self._node_items.pop(node.id, None)
+        if it is not None:
+            self.removeItem(it)
+        if self.on_delete_node:
+            self.on_delete_node(node.id)
+    # ------------------------------------------------------------------ тройник и крестовина из библиотеки
+    @staticmethod
+    def _branch_length_mm(diameter_mm: float) -> float:
+        """Длина бокового патрубка от оси трубы: 300 мм, у больших диаметров больше,
+        чтобы патрубок выходил за стенку основной трубы."""
+        need = math.ceil((float(diameter_mm) / 2.0 + 150.0) / 10.0) * 10.0
+        return max(TEE_BRANCH_LENGTH_MM, float(need))
+    def _drop_tee(self, pos: QPointF) -> bool:
+        """Поставить тройник на трубу под курсором: боковой патрубок 300 мм под 90°. True — поставлен."""
+        px, py = pos.x(), pos.y()
+        d_item = self._duct_under_point(px, py)
+        if d_item is None:
+            self.status_hint.emit("Тройник нужно перетащить прямо на воздуховод.")
+            return False
+        old = d_item.segment
+        sys_obj = self._systems_by_id.get(old.system_id)
+        if sys_obj is None or sys_obj.id is None:
+            return False
+        (ax, ay), (bx, by) = d_item.end_points()
+        length = math.hypot(bx - ax, by - ay)
+        if length < 1.0:
+            return False
+        ux, uy = (bx - ax) / length, (by - ay) / length
+        diam = float(old.diameter_mm)
+        half_fit = self._fitting_dims_mm(NodeType.JUNCTION, diam, diam)[0] / 2.0
+        s_min = self._fitting_end_margin_mm(d_item.start_node, diam, half_fit)
+        s_max = length - self._fitting_end_margin_mm(d_item.end_node, diam, half_fit)
+        if s_max < s_min:
+            self.status_hint.emit(
+                f"Участок слишком короткий для тройника: нужно не менее {s_min + (length - s_max):.0f} мм, "
+                f"а есть {length:.0f} мм."
+            )
+            return False
+        s_c = (px - ax) * ux + (py - ay) * uy
+        s_c = round(s_c / 10.0) * 10.0
+        s_c = max(s_min, min(s_max, s_c))
+        cx = round(ax + ux * s_c, 2)
+        cy = round(ay + uy * s_c, 2)
+        if self._split_blocked(d_item, (cx, cy)):
+            self.status_hint.emit(
+                "Здесь нельзя поставить тройник: рядом глушитель, переход или оборудование."
+            )
+            return False
+        # Сторона бокового патрубка: по положению курсора относительно трубы
+        nx, ny = -uy, ux
+        off = (px - ax) * nx + (py - ay) * ny
+        sign = 1.0 if off >= 0.0 else -1.0
+        branch_len = self._branch_length_mm(diam)
+        ex = round(cx + nx * sign * branch_len, 2)
+        ey = round(cy + ny * sign * branch_len, 2)
+        tee_fit = None
+        if self.catalog_repo is not None:
+            tees = self.catalog_repo.list_fittings(FittingKind.TEE, old.diameter_mm)
+            tee_fit = tees[0] if tees else None
+        color = sys_obj.color_hex
+        junction = NetworkNode(
+            system_id=sys_obj.id,
+            node_type=NodeType.JUNCTION,
+            x_mm=cx,
+            y_mm=cy,
+            fitting_catalog_id=tee_fit.id if tee_fit else None,
+        )
+        if self.on_create_node:
+            self.on_create_node(junction)
+        self._add_node_item(junction, color)
+        self._split_duct_at_node(d_item, junction, (cx, cy), color)
+        end_node = NetworkNode(
+            system_id=sys_obj.id,
+            node_type=NodeType.OPEN_END,
+            x_mm=ex,
+            y_mm=ey,
+        )
+        if self.on_create_node:
+            self.on_create_node(end_node)
+        self._add_node_item(end_node, color)
+        branch = DuctSegment(
+            system_id=sys_obj.id,
+            start_node_id=junction.id or 0,
+            end_node_id=end_node.id or 0,
+            duct_catalog_id=old.duct_catalog_id,
+            diameter_mm=old.diameter_mm,
+            length_mm=branch_len,
+            roughness_mm=old.roughness_mm,
+        )
+        if self.on_create_segment:
+            self.on_create_segment(branch)
+        self._add_duct_item(branch, junction, end_node, color)
+        self.network_changed.emit()
+        self.status_hint.emit(
+            f"Поставлен тройник Ø{old.diameter_mm}, боковой патрубок {branch_len:.0f} мм. "
+            "Продолжите трассу инструментом «Приток» или «Вытяжка» от его конца."
+        )
+        return True
+    def _drop_cross(self, pos: QPointF) -> bool:
+        """Поставить крестовину на трубу под курсором: два боковых патрубка под 90° в обе стороны."""
+        px, py = pos.x(), pos.y()
+        d_item = self._duct_under_point(px, py)
+        if d_item is None:
+            self.status_hint.emit("Крестовину нужно перетащить прямо на воздуховод.")
+            return False
+        old = d_item.segment
+        sys_obj = self._systems_by_id.get(old.system_id)
+        if sys_obj is None or sys_obj.id is None:
+            return False
+        (ax, ay), (bx, by) = d_item.end_points()
+        length = math.hypot(bx - ax, by - ay)
+        if length < 1.0:
+            return False
+        ux, uy = (bx - ax) / length, (by - ay) / length
+        diam = float(old.diameter_mm)
+        half_fit = self._fitting_dims_mm(NodeType.CROSS, diam, diam)[0] / 2.0
+        s_min = self._fitting_end_margin_mm(d_item.start_node, diam, half_fit)
+        s_max = length - self._fitting_end_margin_mm(d_item.end_node, diam, half_fit)
+        if s_max < s_min:
+            self.status_hint.emit(
+                f"Участок слишком короткий для крестовины: нужно не менее {s_min + (length - s_max):.0f} мм, "
+                f"а есть {length:.0f} мм."
+            )
+            return False
+        s_c = (px - ax) * ux + (py - ay) * uy
+        s_c = round(s_c / 10.0) * 10.0
+        s_c = max(s_min, min(s_max, s_c))
+        cx = round(ax + ux * s_c, 2)
+        cy = round(ay + uy * s_c, 2)
+        if self._split_blocked(d_item, (cx, cy)):
+            self.status_hint.emit(
+                "Здесь нельзя поставить крестовину: рядом глушитель, переход или оборудование."
+            )
+            return False
+        nx, ny = -uy, ux
+        branch_len = self._branch_length_mm(diam)
+        color = sys_obj.color_hex
+        # В справочнике фасонных частей крестовины нет, поэтому fitting_catalog_id = None
+        cross = NetworkNode(
+            system_id=sys_obj.id,
+            node_type=NodeType.CROSS,
+            x_mm=cx,
+            y_mm=cy,
+            fitting_catalog_id=None,
+        )
+        if self.on_create_node:
+            self.on_create_node(cross)
+        self._add_node_item(cross, color)
+        self._split_duct_at_node(d_item, cross, (cx, cy), color)
+        for sign in (1.0, -1.0):
+            ex = round(cx + nx * sign * branch_len, 2)
+            ey = round(cy + ny * sign * branch_len, 2)
+            end_node = NetworkNode(
+                system_id=sys_obj.id,
+                node_type=NodeType.OPEN_END,
+                x_mm=ex,
+                y_mm=ey,
+            )
+            if self.on_create_node:
+                self.on_create_node(end_node)
+            self._add_node_item(end_node, color)
+            branch = DuctSegment(
+                system_id=sys_obj.id,
+                start_node_id=cross.id or 0,
+                end_node_id=end_node.id or 0,
+                duct_catalog_id=old.duct_catalog_id,
+                diameter_mm=old.diameter_mm,
+                length_mm=branch_len,
+                roughness_mm=old.roughness_mm,
+            )
+            if self.on_create_segment:
+                self.on_create_segment(branch)
+            self._add_duct_item(branch, cross, end_node, color)
+        self.network_changed.emit()
+        self.status_hint.emit(
+            f"Поставлена крестовина Ø{old.diameter_mm}, боковые патрубки по {branch_len:.0f} мм. "
+            "Продолжите трассу инструментом «Приток» или «Вытяжка» от их концов."
+        )
+        return True
+    # ------------------------------------------------------------------ переход из библиотеки
+    def _drop_reducer(self, pos: QPointF) -> bool:
+        """Поставить переход на трубу: дальше по ходу воздуха диаметр следующий меньший из каталога."""
+        px, py = pos.x(), pos.y()
+        d_item = self._duct_under_point(px, py)
+        if d_item is None:
+            self.status_hint.emit("Переход нужно перетащить прямо на воздуховод.")
+            return False
+        old = d_item.segment
+        sys_obj = self._systems_by_id.get(old.system_id)
+        if sys_obj is None or sys_obj.id is None:
+            return False
+        d_old = int(old.diameter_mm)
+        smaller = [int(x) for x in STANDARD_ROUND_DIAMETERS_MM if int(x) < d_old]
+        if not smaller:
+            self.status_hint.emit(f"У трубы уже наименьший диаметр Ø{d_old}, переход вниз поставить нельзя.")
+            return False
+        d_new = max(smaller)
+        rlen = float(reducer_length_mm(d_old, d_new)[0])
+        (ax, ay), (bx, by) = d_item.end_points()
+        length = math.hypot(bx - ax, by - ay)
+        if length < 1.0:
+            return False
+        ux, uy = (bx - ax) / length, (by - ay) / length
+        s_min = self._end_margin_mm(d_item.start_node, float(d_old)) + rlen / 2.0
+        s_max = length - self._end_margin_mm(d_item.end_node, float(d_old)) - rlen / 2.0
+        if s_max < s_min:
+            self.status_hint.emit(
+                f"Участок слишком короткий для перехода: нужно не менее {s_min + (length - s_max):.0f} мм, "
+                f"а есть {length:.0f} мм."
+            )
+            return False
+        s_c = (px - ax) * ux + (py - ay) * uy
+        s_c = round(s_c / 10.0) * 10.0
+        s_c = max(s_min, min(s_max, s_c))
+        cx = round(ax + ux * s_c, 2)
+        cy = round(ay + uy * s_c, 2)
+        if self._split_blocked(d_item, (cx, cy)):
+            self.status_hint.emit(
+                "Здесь нельзя поставить переход: рядом глушитель, другой переход или оборудование."
+            )
+            return False
+        downstream_is_end = self.flow_sign(old) >= 0
+        color = sys_obj.color_hex
+        node = self._create_reducer_node(old.system_id, (cx, cy), d_old, d_new, color)
+        item_a, item_b = self._split_duct_at_node(d_item, node, (cx, cy), color)
+        target = item_b if downstream_is_end else item_a
+        if target is None:
+            self.network_changed.emit()
+            return True
+        err, _shown = self.change_segment_diameter(target, d_new)
+        if err:
+            # Откат: убираем узел и склеиваем трубу обратно
+            nit = self._node_items.get(node.id) if node.id is not None else None
+            if nit is not None:
+                self._remove_silencer_merge(nit)
+            self.network_changed.emit()
+            self.status_hint.emit(err.replace("\n", " "))
+            return False
+        self.network_changed.emit()
+        self.status_hint.emit(
+            f"Поставлен переход Ø{d_old}/Ø{d_new}. Диаметр дальше можно изменить в «Свойствах»."
+        )
+        return True
+    # ------------------------------------------------------------------ вентилятор на трубе
+    def _drop_inline_fan(self, fan, d_item: DuctGraphicsItem, pos: QPointF) -> bool:
+        """Поставить вентилятор посреди трубы (труба режется). Прежний вентилятор системы снимается."""
+        px, py = pos.x(), pos.y()
+        old = d_item.segment
+        sys_obj = self._systems_by_id.get(old.system_id)
+        if sys_obj is None or sys_obj.id is None:
+            return False
+        (ax, ay), (bx, by) = d_item.end_points()
+        length = math.hypot(bx - ax, by - ay)
+        if length < 1.0:
+            return False
+        ux, uy = (bx - ax) / length, (by - ay) / length
+        diam = float(old.diameter_mm)
+        s_min = self._end_margin_mm(d_item.start_node, diam) + FAN_INLINE_HALF_MM
+        s_max = length - self._end_margin_mm(d_item.end_node, diam) - FAN_INLINE_HALF_MM
+        if s_max < s_min:
+            self.status_hint.emit(
+                f"Участок слишком короткий для вентилятора: нужно не менее {s_min + (length - s_max):.0f} мм, "
+                f"а есть {length:.0f} мм."
+            )
+            return False
+        s_c = (px - ax) * ux + (py - ay) * uy
+        s_c = round(s_c / 10.0) * 10.0
+        s_c = max(s_min, min(s_max, s_c))
+        cx = round(ax + ux * s_c, 2)
+        cy = round(ay + uy * s_c, 2)
+        if self._split_blocked(d_item, (cx, cy)):
+            self.status_hint.emit(
+                "Здесь нельзя поставить вентилятор: рядом глушитель, переход или оборудование."
+            )
+            return False
+        # Вентилятор системы один: прежний снимается (переносится)
+        existing_fan = next(
+            (
+                it.node
+                for it in self._node_items.values()
+                if it.node.system_id == sys_obj.id and it.node.node_type == NodeType.FAN
+            ),
+            None,
+        )
+        if existing_fan is not None:
+            n_ducts = len(self.incident_ducts(existing_fan.id))
+            if n_ducts == 0:
+                self._remove_node_only(existing_fan)
+            else:
+                existing_fan.node_type = NodeType.JUNCTION if n_ducts >= 3 else NodeType.OPEN_END
+                existing_fan.fan_catalog_id = None
+                existing_fan.label = ""
+                self._save_node(existing_fan)
+        node = NetworkNode(
+            system_id=sys_obj.id,
+            node_type=NodeType.FAN,
+            x_mm=cx,
+            y_mm=cy,
+            fan_catalog_id=fan.id,
+            label=f"{sys_obj.code} ({fan.model_name})",
+        )
+        if self.on_create_node:
+            self.on_create_node(node)
+        self._add_node_item(node, sys_obj.color_hex)
+        self._split_duct_at_node(d_item, node, (cx, cy), sys_obj.color_hex)
+        sys_obj.fan_catalog_id = fan.id
+        if self.on_update_system:
+            self.on_update_system(sys_obj)
+        self.network_changed.emit()
+        self.status_hint.emit(
+            f"Вентилятор {fan.model_name} установлен на трубе системы {sys_obj.code}."
+        )
+        return True
+    # ------------------------------------------------------------------ глушители
+    def silencer_item(self, node: NetworkNode) -> SilencerCatalogItem | None:
+        """Запись справочника для узла-глушителя (None, если не найдена)."""
+        sid = node.silencer_catalog_id
+        if sid is None or self.catalog_repo is None:
+            return None
+        if sid not in self._silencer_cache:
+            self._silencer_cache[sid] = self.catalog_repo.get_silencer(sid)
+        return self._silencer_cache[sid]
+    def silencer_dims(self, node: NetworkNode) -> tuple[float, float]:
+        """(длина, диаметр присоединения) глушителя в мм."""
+        info = self.silencer_item(node)
+        if info is None:
+            return (900.0, 160.0)
+        return (float(info.length_mm), float(info.connection_diameter_mm))
+    def _point_in_silencer(self, x_mm: float, y_mm: float) -> bool:
+        """Попадает ли точка в зону глушителя (с небольшим запасом)."""
+        for it in self._node_items.values():
+            if it.node.node_type != NodeType.SILENCER:
+                continue
+            length, diam = self.silencer_dims(it.node)
+            ux, uy = it.silencer_axis()
+            dx = x_mm - it.node.x_mm
+            dy = y_mm - it.node.y_mm
+            along = abs(dx * ux + dy * uy)
+            across = abs(-dx * uy + dy * ux)
+            if along <= length / 2.0 + 100.0 and across <= diam * 0.65 + 100.0:
+                return True
+        return False
+    def _end_margin_mm(self, node: NetworkNode, diameter_mm: float) -> float:
+        """Свободная длина трубы, которую нужно оставить у конца участка рядом с узлом."""
+        if node.node_type == NodeType.SILENCER:
+            return self.silencer_dims(node)[0] / 2.0 + 100.0
+        if node.node_type in BOX_NODE_TYPES:
+            return 100.0  # труба уже кончается на краю бокса
+        if node.node_type in (NodeType.FAN, NodeType.TERMINAL, NodeType.OPEN_END):
+            return 60.0
+        if node.node_type == NodeType.REDUCER:
+            geo = self.reducer_geometry(node)
+            if geo is not None:
+                return geo.length_mm / 2.0 + 100.0
+        return diameter_mm + 60.0  # колено, тройник, переход без геометрии
+    def _seg_length_mm(self, seg: DuctSegment, start_node: NetworkNode, end_node: NetworkNode) -> float:
+        """Длина трубы между фактическими концами (у бокса — по его краю)."""
+        a, b = segment_end_points(start_node, end_node, seg.start_port, seg.end_port)
+        return calc_segment_length_mm(a, b)
+    @staticmethod
+    def _port_at(seg: DuctSegment, node_id: int | None) -> UnitPort | None:
+        """Патрубок, к которому участок подходит у указанного узла."""
+        return seg.start_port if seg.start_node_id == node_id else seg.end_port
+    def _drop_silencer(self, catalog_id: int, pos: QPointF) -> bool:
+        """Вставить глушитель в трубу под курсором. True — если вставлен."""
+        if self.catalog_repo is None:
+            return False
+        sil = self.catalog_repo.get_silencer(catalog_id)
+        if sil is None:
+            return False
+        px, py = pos.x(), pos.y()
+        # Труба под курсором
+        best: DuctGraphicsItem | None = None
+        best_dist = 0.0
+        for d_item in self._duct_items.values():
+            (ax, ay), (bx, by) = d_item.end_points()
+            vx, vy = bx - ax, by - ay
+            l2 = vx * vx + vy * vy
+            if l2 < 1.0:
+                continue
+            t = max(0.0, min(1.0, ((px - ax) * vx + (py - ay) * vy) / l2))
+            dist = math.hypot(px - (ax + t * vx), py - (ay + t * vy))
+            reach = max(150.0, d_item.segment.diameter_mm / 2.0 + 100.0)
+            if dist <= reach and (best is None or dist < best_dist):
+                best = d_item
+                best_dist = dist
+        if best is None:
+            self.status_hint.emit("Глушитель нужно перетащить прямо на воздуховод.")
+            return False
+        old_seg = best.segment
+        if old_seg.diameter_mm != sil.connection_diameter_mm:
+            self.status_hint.emit(
+                f"Диаметр трубы Ø{old_seg.diameter_mm}, а глушителя Ø{sil.connection_diameter_mm}. "
+                "Выберите глушитель того же диаметра."
+            )
+            return False
+        n_start = best.start_node
+        n_end = best.end_node
+        (ax, ay), (bx, by) = best.end_points()
+        length = math.hypot(bx - ax, by - ay)
+        if length < 1.0:
+            return False
+        ux, uy = (bx - ax) / length, (by - ay) / length
+        sil_len = float(sil.length_mm)
+        m_start = self._end_margin_mm(n_start, float(old_seg.diameter_mm))
+        m_end = self._end_margin_mm(n_end, float(old_seg.diameter_mm))
+        s_min = m_start + sil_len / 2.0
+        s_max = length - m_end - sil_len / 2.0
+        if s_max < s_min:
+            need = sil_len + m_start + m_end
+            self.status_hint.emit(
+                f"Участок слишком короткий для глушителя: нужно не менее {need:.0f} мм, "
+                f"а есть {length:.0f} мм (рядом колено, тройник или другое оборудование)."
+            )
+            return False
+        s_c = (px - ax) * ux + (py - ay) * uy
+        s_c = round(s_c / 10.0) * 10.0
+        s_c = max(s_min, min(s_max, s_c))
+        cx = round(ax + ux * s_c, 2)
+        cy = round(ay + uy * s_c, 2)
+        sys_obj = self._systems_by_id.get(old_seg.system_id)
+        color = sys_obj.color_hex if sys_obj is not None else SUPPLY_COLOR_HEX
+        count = sum(1 for it in self._node_items.values() if it.node.node_type == NodeType.SILENCER) + 1
+        node = NetworkNode(
+            system_id=old_seg.system_id,
+            node_type=NodeType.SILENCER,
+            x_mm=cx,
+            y_mm=cy,
+            rotation_deg=round(math.degrees(math.atan2(uy, ux)), 1),
+            silencer_catalog_id=sil.id,
+            label=f"Ш{count}",
+        )
+        if self.on_create_node:
+            self.on_create_node(node)
+        self._add_node_item(node, color)
+        # Убрать старую трубу
+        self.removeItem(best)
+        if old_seg.id is not None:
+            self._duct_items.pop(old_seg.id, None)
+            if self.on_delete_segment:
+                self.on_delete_segment(old_seg.id)
+        len1 = calc_segment_length_mm((ax, ay), (cx, cy))
+        len2 = calc_segment_length_mm((cx, cy), (bx, by))
+        seg_a = DuctSegment(
+            system_id=old_seg.system_id,
+            start_node_id=n_start.id or 0,
+            end_node_id=node.id or 0,
+            duct_catalog_id=old_seg.duct_catalog_id,
+            diameter_mm=old_seg.diameter_mm,
+            length_mm=round(max(len1, 10.0), 1),
+            roughness_mm=old_seg.roughness_mm,
+            flow_m3h=old_seg.flow_m3h,
+            zeta_extra=old_seg.zeta_extra,
+            start_port=old_seg.start_port,
+        )
+        seg_b = DuctSegment(
+            system_id=old_seg.system_id,
+            start_node_id=node.id or 0,
+            end_node_id=n_end.id or 0,
+            duct_catalog_id=old_seg.duct_catalog_id,
+            diameter_mm=old_seg.diameter_mm,
+            length_mm=round(max(len2, 10.0), 1),
+            roughness_mm=old_seg.roughness_mm,
+            flow_m3h=old_seg.flow_m3h,
+            end_port=old_seg.end_port,
+        )
+        for seg, s_n, e_n in ((seg_a, n_start, node), (seg_b, node, n_end)):
+            if self.on_create_segment:
+                self.on_create_segment(seg)
+            self._add_duct_item(seg, s_n, e_n, color)
+        self.status_hint.emit(f"Установлен глушитель {sil.model_name} (L={sil_len:.0f} мм).")
+        self.network_changed.emit()
+        return True
+    def _remove_silencer_merge(self, item: NodeGraphicsItem) -> bool:
+        """Удалить глушитель и склеить две трубы обратно в одну. False — если склеить нельзя."""
+        node = item.node
+        if node.id is None:
+            return False
+        attached = [
+            d for d in self._duct_items.values()
+            if d.segment.start_node_id == node.id or d.segment.end_node_id == node.id
+        ]
+        if len(attached) != 2:
+            return False
+        d1, d2 = attached
+        def other_node(d: DuctGraphicsItem) -> NetworkNode:
+            return d.end_node if d.segment.start_node_id == node.id else d.start_node
+        n1, n2 = other_node(d1), other_node(d2)
+        if n1.id is None or n2.id is None or n1.id == n2.id:
+            return False
+        sys_obj = self._systems_by_id.get(d1.segment.system_id)
+        color = sys_obj.color_hex if sys_obj is not None else SUPPLY_COLOR_HEX
+        merged = DuctSegment(
+            system_id=d1.segment.system_id,
+            start_node_id=n1.id,
+            end_node_id=n2.id,
+            duct_catalog_id=d1.segment.duct_catalog_id,
+            diameter_mm=d1.segment.diameter_mm,
+            length_mm=10.0,
+            roughness_mm=d1.segment.roughness_mm,
+            flow_m3h=max(d1.segment.flow_m3h, d2.segment.flow_m3h),
+            zeta_extra=d1.segment.zeta_extra + d2.segment.zeta_extra,
+            start_port=self._port_at(d1.segment, n1.id),
+            end_port=self._port_at(d2.segment, n2.id),
+        )
+        merged.length_mm = round(max(self._seg_length_mm(merged, n1, n2), 10.0), 1)
+        for d in (d1, d2):
+            self.removeItem(d)
+            if d.segment.id is not None:
+                self._duct_items.pop(d.segment.id, None)
+                if self.on_delete_segment:
+                    self.on_delete_segment(d.segment.id)
+        self.removeItem(item)
+        self._node_items.pop(node.id, None)
+        if self.on_delete_node:
+            self.on_delete_node(node.id)
+        if self.on_create_segment:
+            self.on_create_segment(merged)
+        self._add_duct_item(merged, n1, n2, color)
+        return True
+    # ------------------------------------------------------------------ боксы (коллектор, ПВУ, установка)
+    def _find_box_near(self, x_mm: float, y_mm: float) -> NetworkNode | None:
+        """Бокс, в который (или рядом с краем которого) попала точка."""
+        for it in self._node_items.values():
+            if it.node.node_type in BOX_NODE_TYPES and point_in_box(it.node, x_mm, y_mm, BOX_CLICK_MARGIN_MM):
+                return it.node
+        return None
+    def _system_has_root(self, system_id: int) -> bool:
+        """Есть ли в системе вентилятор или установка (корень сети)."""
+        for it in self._node_items.values():
+            n = it.node
+            if n.node_type == NodeType.FAN and n.system_id == system_id:
+                return True
+            if n.node_type in UNIT_NODE_TYPES and system_id in (n.system_id, n.exhaust_system_id):
+                return True
+        return False
+    def _box_system_error(self, box: NetworkNode, sys_obj: VentSystem, port: UnitPort | None) -> str:
+        """Пустая строка — подключать можно; иначе понятное объяснение, почему нельзя."""
+        if box.node_type == NodeType.COLLECTOR:
+            if box.system_id != sys_obj.id:
+                return "Этот коллектор принадлежит другой системе. Переключите инструмент (Приток/Вытяжка)."
+            return ""
+        if port is None:
+            return "Не удалось определить патрубок."
+        if port in OPEN_PORTS:
+            return f"«{PORT_TITLES[port]}» — открытый патрубок: трубы к нему не подключаются."
+        want_id = box.exhaust_system_id if port == UnitPort.EXHAUST else box.system_id
+        if sys_obj.id != want_id:
+            if port == UnitPort.EXHAUST:
+                return "К патрубку «Вытяжка» подключается вытяжная система: включите инструмент «Вытяжка (В1)»."
+            return "К патрубку «Приток» подключается приточная система: включите инструмент «Приток (П1)»."
+        return ""
+    def _resolve_box_target(self, box: NetworkNode, x: float, y: float, sys_obj: VentSystem) -> _Target:
+        start = self._draw_start_node
+        if start is not None and start.id == box.id:
+            return _Target(x, y, error="Труба уже начинается от этого оборудования. Укажите следующую точку в стороне от него.")
+        if start is not None and start.node_type in BOX_NODE_TYPES:
+            return _Target(x, y, error="Оборудование нельзя соединять напрямую: сначала поставьте точку трассы.")
+        port: UnitPort | None = None
+        if box.node_type in UNIT_NODE_TYPES:
+            port, _dist = nearest_port(box, x, y)
+        err = self._box_system_error(box, sys_obj, port)
+        if err:
+            return _Target(x, y, error=err)
+        if start is None:  # трасса начинается у бокса
+            if box.node_type == NodeType.COLLECTOR:
+                return _Target(box.x_mm, box.y_mm, box, None, True)
+            pt, _n = box_ports(box)[port]  # type: ignore[index]
+            return _Target(pt[0], pt[1], box, port, True)
+        # трасса заканчивается у бокса
+        s_xy = (start.x_mm, start.y_mm)
+        if box.node_type == NodeType.COLLECTOR:
+            att = collector_attach(box, s_xy)
+            if att is None:
+                return _Target(
+                    x, y,
+                    error="К коллектору труба подходит прямо к стороне: поставьте точку трассы напротив нужной стороны.",
+                )
+            return _Target(att[0][0], att[0][1], box, None, True)
+        (px, py), (nx, ny) = box_ports(box)[port]  # type: ignore[index]
+        if (s_xy[0] - px) * nx + (s_xy[1] - py) * ny <= 1.0:
+            return _Target(x, y, error="К патрубку труба подходит снаружи: поставьте точку трассы с его стороны.")
+        if not is_angle_multiple(s_xy, (px, py)):
+            return _Target(
+                x, y,
+                error="К патрубку труба подходит под углом 0°, 45° или 90°: выровняйте точку трассы по высоте патрубка.",
+            )
+        return _Target(px, py, box, port, True)
+    def _draw_start_point(self, tx: float, ty: float) -> tuple[float, float]:
+        """Фактическое начало текущей трубы (у бокса — точка на его краю)."""
+        s = self._draw_start_node
+        if s is None:
+            return (tx, ty)
+        if s.node_type in BOX_NODE_TYPES:
+            return attach_point(s, (tx, ty), self._draw_start_port)
+        return (s.x_mm, s.y_mm)
+    def _start_link_ok(self, tx: float, ty: float) -> bool:
+        """Можно ли провести трубу от начала цепочки к точке (с учётом углов 0/45/90)."""
+        s = self._draw_start_node
+        if s is None:
+            return True
+        if s.node_type not in BOX_NODE_TYPES:
+            return is_angle_multiple((s.x_mm, s.y_mm), (tx, ty))
+        if s.node_type == NodeType.COLLECTOR:
+            return collector_attach(s, (tx, ty)) is not None
+        if self._draw_start_port is None:
+            return False
+        (px, py), (nx, ny) = box_ports(s)[self._draw_start_port]
+        if (tx - px) * nx + (ty - py) * ny <= 1.0:
+            return False
+        return is_angle_multiple((px, py), (tx, ty))
+    def _snap_from_box_start(self, x: float, y: float, system_id: int) -> tuple[float, float, NetworkNode | None]:
+        """Привязка точки, когда трасса начата от коллектора или установки."""
+        start = self._draw_start_node
+        assert start is not None
+        existing = self._find_nearest_node(x, y, system_id)
+        if existing is not None:
+            if self._start_link_ok(existing.x_mm, existing.y_mm):
+                return (existing.x_mm, existing.y_mm, existing)
+            self.status_hint.emit("Труба от оборудования идёт прямо от его стороны (0°, 45° или 90°).")
+        if self.snap_grid_enabled:
+            x, y = snap_to_grid(x, y, self.grid_step_mm)
+        if start.node_type == NodeType.COLLECTOR:
+            x0, y0, x1, y1 = box_rect(start)
+            w, h = box_size(start)
+            dx, dy = x - start.x_mm, y - start.y_mm
+            if abs(dx) / (w / 2.0) >= abs(dy) / (h / 2.0):
+                lo, hi = y0 + 50.0, y1 - 50.0
+                yy = min(max(y, lo), hi)
+                if self.snap_grid_enabled:
+                    ys = snap_to_grid(0.0, yy, self.grid_step_mm)[1]
+                    if lo <= ys <= hi:
+                        yy = ys
+                xx = max(x, x1 + 200.0) if dx >= 0 else min(x, x0 - 200.0)
+                return (xx, yy, None)
+            lo, hi = x0 + 50.0, x1 - 50.0
+            xx = min(max(x, lo), hi)
+            if self.snap_grid_enabled:
+                xs = snap_to_grid(xx, 0.0, self.grid_step_mm)[0]
+                if lo <= xs <= hi:
+                    xx = xs
+            yy = max(y, y1 + 200.0) if dy >= 0 else min(y, y0 - 200.0)
+            return (xx, yy, None)
+        port = self._draw_start_port
+        if port is None:
+            return (x, y, None)
+        (ox, oy), (nx, ny) = box_ports(start)[port]
+        x, y = snap_ortho_angle((ox, oy), (x, y), step_deg=45.0)
+        if (x - ox) * nx + (y - oy) * ny <= 0:
+            x, y = ox + nx * 250.0, oy + ny * 250.0
+        return (x, y, None)
+    def _box_placement_error(self, node: NetworkNode) -> str:
+        """Пустая строка — бокс можно поставить; иначе причина отказа."""
+        x0, y0, x1, y1 = box_rect(node)
+        for it in self._node_items.values():
+            o = it.node
+            if o.node_type in BOX_NODE_TYPES:
+                ox0, oy0, ox1, oy1 = box_rect(o)
+                if x0 < ox1 and ox0 < x1 and y0 < oy1 and oy0 < y1:
+                    return "Здесь уже стоит другое оборудование. Выберите свободное место."
+            elif x0 < o.x_mm < x1 and y0 < o.y_mm < y1:
+                return "В этом месте уже есть элементы трассы. Выберите свободное место."
+        for d in self._duct_items.values():
+            (ax, ay), (bx, by) = d.end_points()
+            steps = max(2, int(math.hypot(bx - ax, by - ay) / 50.0))
+            for i in range(steps + 1):
+                t = i / steps
+                px, py = ax + (bx - ax) * t, ay + (by - ay) * t
+                if x0 + 5.0 < px < x1 - 5.0 and y0 + 5.0 < py < y1 - 5.0:
+                    return "Здесь проходит воздуховод. Выберите свободное место."
+        return ""
+    def _drop_box(self, category: str, x_mm: float, y_mm: float, heater: bool) -> bool:
+        """Поставить коллектор, ПВУ или приточную установку. True — если поставлено."""
+        sup = self._systems_by_type.get(SystemType.SUPPLY)
+        exh = self._systems_by_type.get(SystemType.EXHAUST)
+        if category == "collector":
+            owner = self._systems_by_type.get(self.active_drop_system)
+            node_type = NodeType.COLLECTOR
+            prefix = "К"
+        elif category == "erv":
+            owner = sup
+            node_type = NodeType.ERV
+            prefix = "ПВУ"
+            if sup is None or exh is None or sup.id is None or exh.id is None:
+                self.status_hint.emit("Для ПВУ нужны приточная и вытяжная системы.")
+                return False
+        else:
+            owner = sup
+            node_type = NodeType.SUPPLY_UNIT
+            prefix = "ПУ"
+        if owner is None or owner.id is None:
+            self.status_hint.emit("Не найдена система для этого оборудования.")
+            return False
+        node = NetworkNode(system_id=owner.id, node_type=node_type, x_mm=x_mm, y_mm=y_mm)
+        if node_type == NodeType.ERV and exh is not None:
+            node.exhaust_system_id = exh.id
+        apply_box_defaults(node, with_heater=heater)
+        err = self._box_placement_error(node)
+        if err:
+            self.status_hint.emit(err)
+            return False
+        count = sum(1 for it in self._node_items.values() if it.node.node_type == node_type) + 1
+        node.label = f"{prefix}{count}"
+        if self.on_create_node:
+            self.on_create_node(node)
+        self._add_node_item(node, owner.color_hex)
+        self.status_hint.emit(
+            f"Размещено: {BOX_TITLES[node_type]}. Трубы подводятся инструментом «Приток» или «Вытяжка»: "
+            "кликните по оборудованию (у патрубка), затем ведите трассу."
+        )
+        self.network_changed.emit()
+        return True
+    def refresh_box_attachments(self, node: NetworkNode) -> None:
+        """Размеры бокса изменились: пересчитать длины подходящих труб и перерисовать."""
+        if node.id is None:
+            return
+        for d in list(self._duct_items.values()):
+            seg = d.segment
+            if seg.start_node_id != node.id and seg.end_node_id != node.id:
+                continue
+            new_len = round(max(self._seg_length_mm(seg, d.start_node, d.end_node), 10.0), 1)
+            if abs(new_len - seg.length_mm) > 0.05:
+                seg.length_mm = new_len
+                if self.on_create_segment:
+                    self.on_create_segment(seg)
+        item = self._node_items.get(node.id)
+        if item is not None:
+            item.refresh_label()
+        self.network_changed.emit()
+    # ------------------------------------------------------------------ setup
+    def set_catalog_repo(self, repo: CatalogRepository) -> None:
+        self.catalog_repo = repo
+        self._silencer_cache.clear()
+    def set_systems(self, systems: list[VentSystem]) -> None:
+        self._systems_by_id = {s.id: s for s in systems if s.id is not None}
+        self._systems_by_type = {}
+        for s in systems:
+            if s.system_type not in self._systems_by_type:
+                self._systems_by_type[s.system_type] = s
+    def load_underlay(self, plan: UnderlayPlan) -> bool:
+        if self._underlay_item is not None:
+            self.removeItem(self._underlay_item)
+            self._underlay_item = None
+        self._underlay_plan = plan
+        if not plan.image_path:
+            return False
+        pixmap = QPixmap(plan.image_path)
+        if pixmap.isNull():
+            return False
+        plan.image_width_px = pixmap.width()
+        plan.image_height_px = pixmap.height()
+        item = QGraphicsPixmapItem(pixmap)
+        item.setZValue(-100)
+        item.setOpacity(0.85)
+        item.setScale(plan.mm_per_px)
+        self.addItem(item)
+        self._underlay_item = item
+        return True
+    def apply_underlay_scale(self, mm_per_px: float) -> None:
+        if self._underlay_plan is not None:
+            self._underlay_plan.mm_per_px = mm_per_px
+        if self._underlay_item is not None:
+            self._underlay_item.setScale(mm_per_px)
+    def clear_underlay(self) -> None:
+        """Убирает подложку со сцены (например, при открытии проекта без подложки)."""
+        if self._underlay_item is not None:
+            self.removeItem(self._underlay_item)
+            self._underlay_item = None
+        self._underlay_plan = None
+    def clear_network_items(self) -> None:
+        for item in list(self._duct_items.values()):
+            self.removeItem(item)
+        for item in list(self._node_items.values()):
+            self.removeItem(item)
+        self._duct_items.clear()
+        self._node_items.clear()
+        self._incident_index = None
+        self._flow_cache = None
+        self._silencer_cache.clear()
+        self._reducer_cache.clear()
+        self._applied_shift.clear()
+        self.topology_version += 1
+    def load_network(self, nodes: list[NetworkNode], segments: list[DuctSegment]) -> None:
+        self.clear_network_items()
+        self._bulk_loading = True
+        try:
+            nodes_by_id = {n.id: n for n in nodes if n.id is not None}
+            for n in nodes_by_id.values():  # без дублей (ПВУ может прийти из двух систем)
+                sys_obj = self._systems_by_id.get(n.system_id)
+                color = sys_obj.color_hex if sys_obj else SUPPLY_COLOR_HEX
+                self._add_node_item(n, color)
+            for seg in segments:
+                if seg.id is not None and seg.start_node_id in nodes_by_id and seg.end_node_id in nodes_by_id:
+                    sys_obj = self._systems_by_id.get(seg.system_id)
+                    color = sys_obj.color_hex if sys_obj else SUPPLY_COLOR_HEX
+                    self._add_duct_item(
+                        seg,
+                        nodes_by_id[seg.start_node_id],
+                        nodes_by_id[seg.end_node_id],
+                        color,
+                    )
+        finally:
+            self._bulk_loading = False
+        self.bump_topology()
+    def refresh_labels(self) -> None:
+        self.bump_topology()
+        for n_item in self._node_items.values():
+            n_item.refresh_label()
+    def set_render_mode(self, mode: DuctRenderMode) -> None:
+        self.render_mode = mode
+        for item in self._duct_items.values():
+            item.set_render_mode(mode)
+        for nit in self._node_items.values():
+            nit.refresh_reducer_geometry()
+    def set_tool_mode(self, mode: ToolMode) -> None:
+        self._cancel_active_operation()
+        self.tool_mode = mode
+        if mode == ToolMode.CALIBRATE:
+            self.status_hint.emit("Калибровка: кликните 1-ю точку на подложке.")
+        elif mode == ToolMode.DRAW_SUPPLY:
+            self.active_drop_system = SystemType.SUPPLY
+            self.status_hint.emit("Приток (синий): кликните точку, существующую трубу или оборудование. ПКМ/Esc — завершить.")
+        elif mode == ToolMode.DRAW_EXHAUST:
+            self.active_drop_system = SystemType.EXHAUST
+            self.status_hint.emit("Вытяжка (красный): кликните точку, существующую трубу или оборудование. ПКМ/Esc — завершить.")
+        else:
+            self.status_hint.emit("Выбор: кликните элемент или перетащите оборудование из библиотеки.")
+    def _cancel_active_operation(self) -> None:
+        self._calib_p1_scene = None
+        if self._calib_overlay is not None:
+            self.removeItem(self._calib_overlay)
+            self._calib_overlay = None
+        self._draw_start_node = None
+        self._draw_start_port = None
+        self._draw_prev_node = None
+        self._draw_prev_diameter_mm = None
+        if self._preview_line is not None:
+            self.removeItem(self._preview_line)
+            self._preview_line = None
+    def _active_draw_system(self) -> VentSystem | None:
+        if self.tool_mode == ToolMode.DRAW_SUPPLY:
+            return self._systems_by_type.get(SystemType.SUPPLY)
+        if self.tool_mode == ToolMode.DRAW_EXHAUST:
+            return self._systems_by_type.get(SystemType.EXHAUST)
+        return None
+    def _find_nearest_node(
+        self,
+        x_mm: float,
+        y_mm: float,
+        system_id: int | None = None,
+    ) -> NetworkNode | None:
+        best_node: NetworkNode | None = None
+        best_dist = self.node_snap_radius_mm
+        for item in self._node_items.values():
+            if item.node.node_type == NodeType.SILENCER:
+                continue  # к глушителю трубы не подключаются
+            if item.node.node_type in BOX_NODE_TYPES:
+                continue  # к боксам подключаются через _resolve_box_target
+            if system_id is not None and item.node.system_id != system_id:
+                continue
+            d = math.hypot(item.node.x_mm - x_mm, item.node.y_mm - y_mm)
+            if d <= best_dist:
+                best_dist = d
+                best_node = item.node
+        return best_node
+    def _find_segment_to_split(
+        self,
+        x_mm: float,
+        y_mm: float,
+        system_id: int,
+    ) -> tuple[DuctGraphicsItem, tuple[float, float]] | None:
+        """If click falls close to an existing segment (away from endpoints), return (item, split_xy)."""
+        best_hit: tuple[DuctGraphicsItem, tuple[float, float]] | None = None
+        best_dist = self.node_snap_radius_mm
+        for d_item in self._duct_items.values():
+            if d_item.segment.system_id != system_id:
+                continue
+            a, b = d_item.end_points()
+            proj, dist = project_point_onto_segment((x_mm, y_mm), a, b)
+            # Не вставлять тройник в зону глушителя, перехода и вплотную к боксу
+            if self._split_blocked(d_item, proj):
+                continue
+            if dist <= best_dist:
+                best_dist = dist
+                best_hit = (d_item, proj)
+        return best_hit
+    def _split_segment_with_tee(
+        self,
+        d_item: DuctGraphicsItem,
+        split_xy: tuple[float, float],
+        sys_obj: VentSystem,
+    ) -> NetworkNode:
+        """Split an existing segment at `split_xy` and insert a JUNCTION (tee) node."""
+        old_seg = d_item.segment
+        n_start = d_item.start_node
+        n_end = d_item.end_node
+        a, b = d_item.end_points()
+        tee_fit = None
+        if self.catalog_repo is not None:
+            tees = self.catalog_repo.list_fittings(FittingKind.TEE, old_seg.diameter_mm)
+            tee_fit = tees[0] if tees else None
+        junction = NetworkNode(
+            system_id=sys_obj.id or 0,
+            node_type=NodeType.JUNCTION,
+            x_mm=split_xy[0],
+            y_mm=split_xy[1],
+            fitting_catalog_id=tee_fit.id if tee_fit else None,
+        )
+        if self.on_create_node:
+            self.on_create_node(junction)
+        self._add_node_item(junction, sys_obj.color_hex)
+        # Remove old segment
+        self.removeItem(d_item)
+        if old_seg.id is not None:
+            self._duct_items.pop(old_seg.id, None)
+            if self.on_delete_segment:
+                self.on_delete_segment(old_seg.id)
+        # Create 2 replacement segments
+        len1 = calc_segment_length_mm(a, split_xy)
+        len2 = calc_segment_length_mm(split_xy, b)
+        seg_a = DuctSegment(
+            system_id=sys_obj.id or 0,
+            start_node_id=n_start.id or 0,
+            end_node_id=junction.id or 0,
+            diameter_mm=old_seg.diameter_mm,
+            length_mm=round(max(len1, 10.0), 1),
+            roughness_mm=old_seg.roughness_mm,
+            start_port=old_seg.start_port,
+        )
+        seg_b = DuctSegment(
+            system_id=sys_obj.id or 0,
+            start_node_id=junction.id or 0,
+            end_node_id=n_end.id or 0,
+            diameter_mm=old_seg.diameter_mm,
+            length_mm=round(max(len2, 10.0), 1),
+            roughness_mm=old_seg.roughness_mm,
+            end_port=old_seg.end_port,
+        )
+        for seg, s_n, e_n in ((seg_a, n_start, junction), (seg_b, junction, n_end)):
+            if self.on_create_segment:
+                self.on_create_segment(seg)
+            self._add_duct_item(seg, s_n, e_n, sys_obj.color_hex)
+        self.status_hint.emit(f"Автоматически вставлен тройник Ø{old_seg.diameter_mm}.")
+        return junction
+    def _snap_draw_point(self, scene_pos: QPointF, system_id: int) -> tuple[float, float, NetworkNode | None]:
+        """Привязка точки: к узлу (если угол допустим), к сетке, затем к углам 0/45/90°."""
+        x, y = scene_pos.x(), scene_pos.y()
+        start = self._draw_start_node
+        if start is not None and start.node_type in BOX_NODE_TYPES:
+            return self._snap_from_box_start(x, y, system_id)
+        existing = self._find_nearest_node(x, y, system_id)
+        if existing is not None:
+            if start is None or existing is start:
+                return (existing.x_mm, existing.y_mm, existing)
+            if is_angle_multiple((start.x_mm, start.y_mm), (existing.x_mm, existing.y_mm)):
+                return (existing.x_mm, existing.y_mm, existing)
+            self.status_hint.emit("Подключение к узлу под углом, не кратным 45°, невозможно.")
+        if self.snap_grid_enabled:
+            x, y = snap_to_grid(x, y, self.grid_step_mm)
+        if start is not None:
+            x, y = snap_ortho_angle((start.x_mm, start.y_mm), (x, y), step_deg=45.0)
+        return (x, y, None)
+    def _resolve_target(self, scene_pos: QPointF, sys_obj: VentSystem) -> _Target:
+        """Куда придёт труба: на бокс (с учётом патрубка) или в обычную точку трассы."""
+        x, y = scene_pos.x(), scene_pos.y()
+        box = self._find_box_near(x, y)
+        if box is not None:
+            return self._resolve_box_target(box, x, y, sys_obj)
+        sx, sy, node = self._snap_draw_point(scene_pos, sys_obj.id or 0)
+        return _Target(sx, sy, node)
+    def mouseMoveEvent(self, event: QGraphicsSceneMouseEvent) -> None:
+        pos = event.scenePos()
+        self.cursor_moved_mm.emit(pos.x(), pos.y())
+        if self.tool_mode == ToolMode.CALIBRATE and self._calib_p1_scene is not None:
+            if self._calib_overlay is None:
+                self._calib_overlay = QGraphicsPathItem()
+                pen = QPen(QColor("#00AA44"))
+                pen.setWidthF(2.0)
+                pen.setCosmetic(True)
+                self._calib_overlay.setPen(pen)
+                self._calib_overlay.setZValue(100)
+                self.addItem(self._calib_overlay)
+            self._calib_overlay.setPath(build_calibration_marker_path(self._calib_p1_scene, pos))
+            event.accept()
+            return
+        if self.tool_mode in (ToolMode.DRAW_SUPPLY, ToolMode.DRAW_EXHAUST) and self._draw_start_node is not None:
+            sys_obj = self._active_draw_system()
+            if sys_obj is not None and sys_obj.id is not None:
+                tgt = self._resolve_target(pos, sys_obj)
+                if self._preview_line is None:
+                    self._preview_line = QGraphicsLineItem()
+                    color = SUPPLY_COLOR_HEX if self.tool_mode == ToolMode.DRAW_SUPPLY else EXHAUST_COLOR_HEX
+                    pen = QPen(QColor(color))
+                    pen.setStyle(Qt.PenStyle.DashLine)
+                    pen.setWidthF(2.0)
+                    pen.setCosmetic(True)
+                    self._preview_line.setPen(pen)
+                    self._preview_line.setZValue(50)
+                    self.addItem(self._preview_line)
+                x0, y0 = self._draw_start_point(tgt.x, tgt.y)
+                self._preview_line.setLine(x0, y0, tgt.x, tgt.y)
+                if tgt.error:
+                    self.status_hint.emit(tgt.error)
+                else:
+                    length = calc_segment_length_mm((x0, y0), (tgt.x, tgt.y))
+                    self.status_hint.emit(f"Длина участка: {length:.0f} мм (Ø{self.active_diameter_mm})")
+        super().mouseMoveEvent(event)
+    def mousePressEvent(self, event: QGraphicsSceneMouseEvent) -> None:
+        if event.button() == Qt.MouseButton.RightButton:
+            if self.tool_mode != ToolMode.SELECT:
+                self._cancel_active_operation()
+                self.set_tool_mode(self.tool_mode)
+                event.accept()
+                return
+        if event.button() == Qt.MouseButton.LeftButton:
+            pos = event.scenePos()
+            # Calibration mode
+            if self.tool_mode == ToolMode.CALIBRATE:
+                if self._calib_p1_scene is None:
+                    self._calib_p1_scene = pos
+                    self._calib_overlay = QGraphicsPathItem(build_calibration_marker_path(pos))
+                    pen = QPen(QColor("#00AA44"))
+                    pen.setWidthF(2.0)
+                    pen.setCosmetic(True)
+                    self._calib_overlay.setPen(pen)
+                    self._calib_overlay.setZValue(100)
+                    self.addItem(self._calib_overlay)
+                    self.status_hint.emit("Калибровка: кликните 2-ю точку на подложке.")
+                else:
+                    p1_scene = self._calib_p1_scene
+                    p2_scene = pos
+                    scale = self._underlay_plan.mm_per_px if self._underlay_plan else 10.0
+                    p1_px = (p1_scene.x() / scale, p1_scene.y() / scale)
+                    p2_px = (p2_scene.x() / scale, p2_scene.y() / scale)
+                    self._cancel_active_operation()
+                    self.calibration_picked.emit(p1_px, p2_px)
+                event.accept()
+                return
+            # Smart duct drawing mode
+            if self.tool_mode in (ToolMode.DRAW_SUPPLY, ToolMode.DRAW_EXHAUST):
+                sys_obj = self._active_draw_system()
+                if sys_obj is None or sys_obj.id is None:
+                    return
+                if self._point_in_silencer(pos.x(), pos.y()):
+                    self.status_hint.emit(
+                        "Здесь стоит глушитель: к нему нельзя подключать трубы. Выберите другую точку."
+                    )
+                    event.accept()
+                    return
+                tgt = self._resolve_target(pos, sys_obj)
+                if tgt.error:
+                    self.status_hint.emit(tgt.error)
+                    event.accept()
+                    return
+                sx, sy = tgt.x, tgt.y
+                # --- первая точка трассы ---
+                if self._draw_start_node is None:
+                    if tgt.is_box and tgt.node is not None:
+                        self._draw_start_node = tgt.node
+                        self._draw_start_port = tgt.port
+                        if tgt.port is not None:
+                            self.status_hint.emit(
+                                f"Патрубок «{PORT_TITLES[tgt.port]}»: укажите следующую точку трассы (ПКМ — завершить)."
+                            )
+                        else:
+                            self.status_hint.emit(
+                                "Коллектор: укажите точку напротив нужной стороны, труба выйдет прямо от неё."
+                            )
+                        event.accept()
+                        return
+                    if tgt.node is not None:
+                        self._draw_start_node = tgt.node
+                    else:
+                        # Check if user clicked on an existing straight segment -> auto-insert tee!
+                        hit = self._find_segment_to_split(pos.x(), pos.y(), sys_obj.id)
+                        if hit is not None:
+                            d_item, split_xy = hit
+                            self._draw_start_node = self._split_segment_with_tee(d_item, split_xy, sys_obj)
+                            self._draw_prev_diameter_mm = d_item.segment.diameter_mm
+                        else:
+                            first_type = (
+                                NodeType.JUNCTION if self._system_has_root(sys_obj.id) else NodeType.FAN
+                            )
+                            new_node = NetworkNode(
+                                system_id=sys_obj.id,
+                                node_type=first_type,
+                                x_mm=sx,
+                                y_mm=sy,
+                                label=sys_obj.code if first_type == NodeType.FAN else "",
+                            )
+                            if self.on_create_node:
+                                self.on_create_node(new_node)
+                            self._add_node_item(new_node, sys_obj.color_hex)
+                            self._draw_start_node = new_node
+                    self.status_hint.emit("Укажите следующую точку трассы (ПКМ — завершить).")
+                    event.accept()
+                    return
+                # --- очередной участок ---
+                start_pt = self._draw_start_point(sx, sy)
+                length = calc_segment_length_mm(start_pt, (sx, sy))
+                if length < 10.0:
+                    event.accept()
+                    return
+                step = plan_smart_extension(
+                    system_id=sys_obj.id,
+                    prev_node=self._draw_prev_node,
+                    start_node=self._draw_start_node,
+                    prev_diameter_mm=self._draw_prev_diameter_mm,
+                    target_xy_mm=(sx, sy),
+                    new_diameter_mm=self.active_diameter_mm,
+                    existing_end_node=tgt.node,
+                    catalog_repo=self.catalog_repo,
+                )
+                # Persist new and updated nodes
+                for upd_node in step.updated_nodes:
+                    if self.on_update_node:
+                        self.on_update_node(upd_node)
+                    if upd_node.id in self._node_items:
+                        self._node_items[upd_node.id].refresh_label()
+                for n in step.new_nodes:
+                    if self.on_create_node:
+                        self.on_create_node(n)
+                    self._add_node_item(n, sys_obj.color_hex)
+                # Resolve segment node IDs when an intermediate REDUCER was inserted
+                if len(step.new_segments) == 2 and len(step.new_nodes) >= 1:
+                    red_node = next(n for n in step.new_nodes if n.node_type == NodeType.REDUCER)
+                    step.new_segments[0].start_node_id = self._draw_start_node.id or 0
+                    step.new_segments[0].end_node_id = red_node.id or 0
+                    step.new_segments[1].start_node_id = red_node.id or 0
+                    step.new_segments[1].end_node_id = step.end_node.id or 0
+                    pairs = [
+                        (step.new_segments[0], self._draw_start_node, red_node),
+                        (step.new_segments[1], red_node, step.end_node),
+                    ]
+                else:
+                    step.new_segments[0].start_node_id = self._draw_start_node.id or 0
+                    step.new_segments[0].end_node_id = step.end_node.id or 0
+                    pairs = [(step.new_segments[0], self._draw_start_node, step.end_node)]
+                # Патрубки и длины у боксов
+                if self._draw_start_node.node_type in BOX_NODE_TYPES:
+                    pairs[0][0].start_port = self._draw_start_port
+                if tgt.is_box:
+                    pairs[-1][0].end_port = tgt.port
+                for seg, s_n, e_n in pairs:
+                    if s_n.node_type in BOX_NODE_TYPES or e_n.node_type in BOX_NODE_TYPES:
+                        seg.length_mm = round(max(self._seg_length_mm(seg, s_n, e_n), 10.0), 1)
+                for seg, s_n, e_n in pairs:
+                    if self.on_create_segment:
+                        self.on_create_segment(seg)
+                    self._add_duct_item(seg, s_n, e_n, sys_obj.color_hex)
+                hint_parts: list[str] = []
+                if step.inserted_elbow:
+                    hint_parts.append(f"вставлен {step.inserted_elbow.name}")
+                if step.inserted_reducer:
+                    hint_parts.append(f"вставлен {step.inserted_reducer.name}")
+                if tgt.is_box:
+                    # Труба дошла до оборудования: цепочка закончена, следующий клик начнёт новую трубу.
+                    self._cancel_active_operation()
+                    hint_parts.append("труба подключена к оборудованию, можно начать новую")
+                else:
+                    if self._draw_start_node.node_type in BOX_NODE_TYPES:
+                        # Для расчёта поворота на следующем узле нужна точка, где труба вышла из бокса
+                        self._draw_prev_node = NetworkNode(
+                            system_id=sys_obj.id,
+                            node_type=NodeType.OPEN_END,
+                            x_mm=start_pt[0],
+                            y_mm=start_pt[1],
+                        )
+                    else:
+                        self._draw_prev_node = self._draw_start_node
+                    self._draw_start_port = None
+                    self._draw_start_node = step.end_node
+                    self._draw_prev_diameter_mm = self.active_diameter_mm
+                if hint_parts:
+                    self.status_hint.emit("Умное рисование: " + ", ".join(hint_parts))
+                self.network_changed.emit()
+                event.accept()
+                return
+        super().mousePressEvent(event)
+    # --- Drag-and-Drop from LibraryDock ---
+    def dragEnterEvent(self, event: QGraphicsSceneDragDropEvent) -> None:
+        if event.mimeData().hasFormat(HVAC_MIME_TYPE):
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+    def dragMoveEvent(self, event: QGraphicsSceneDragDropEvent) -> None:
+        if event.mimeData().hasFormat(HVAC_MIME_TYPE):
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+    def dropEvent(self, event: QGraphicsSceneDragDropEvent) -> None:
+        if not event.mimeData().hasFormat(HVAC_MIME_TYPE) or self.catalog_repo is None:
+            event.ignore()
+            return
+        payload = json.loads(bytes(event.mimeData().data(HVAC_MIME_TYPE)).decode("utf-8"))
+        category = payload.get("category")
+        catalog_id = int(payload.get("catalog_id", 0) or 0)
+        if category == "silencer":
+            if self._drop_silencer(catalog_id, event.scenePos()):
+                event.acceptProposedAction()
+            else:
+                event.ignore()
+            return
+        if category == "tee":
+            if self._drop_tee(event.scenePos()):
+                event.acceptProposedAction()
+            else:
+                event.ignore()
+            return
+        if category == "cross":
+            if self._drop_cross(event.scenePos()):
+                event.acceptProposedAction()
+            else:
+                event.ignore()
+            return
+        if category == "reducer":
+            if self._drop_reducer(event.scenePos()):
+                event.acceptProposedAction()
+            else:
+                event.ignore()
+            return
+        pos = event.scenePos()
+        x_mm, y_mm = snap_to_grid(pos.x(), pos.y(), self.grid_step_mm) if self.snap_grid_enabled else (pos.x(), pos.y())
+        if category in ("collector", "erv", "supply_unit"):
+            if self._drop_box(str(category), x_mm, y_mm, bool(payload.get("heater", False))):
+                event.acceptProposedAction()
+            else:
+                event.ignore()
+            return
+        sys_obj = self._systems_by_type.get(self.active_drop_system)
+        if sys_obj is None or sys_obj.id is None:
+            event.ignore()
+            return
+        if category == "terminal":
+            term = self.catalog_repo.get_terminal(catalog_id)
+            if term is None:
+                return
+            nearest = self._find_nearest_node(pos.x(), pos.y(), sys_obj.id)
+            nom_flow = round((term.min_flow_m3h + term.max_flow_m3h) / 2.0, 0)
+            term_count = sum(
+                1 for it in self._node_items.values()
+                if it.node.system_id == sys_obj.id and it.node.node_type == NodeType.TERMINAL
+            ) + 1
+            prefix = "Д" if term.kind.value == "diffuser" else "Р"
+            if nearest is not None and nearest.node_type in (NodeType.OPEN_END, NodeType.TERMINAL):
+                nearest.node_type = NodeType.TERMINAL
+                nearest.terminal_catalog_id = term.id
+                if nearest.flow_m3h <= 0:
+                    nearest.flow_m3h = nom_flow
+                if not nearest.label:
+                    nearest.label = f"{prefix}{term_count}"
+                if self.on_update_node:
+                    self.on_update_node(nearest)
+                self._node_items[nearest.id].refresh_label()  # type: ignore[index]
+            else:
+                node = NetworkNode(
+                    system_id=sys_obj.id,
+                    node_type=NodeType.TERMINAL,
+                    x_mm=x_mm,
+                    y_mm=y_mm,
+                    terminal_catalog_id=term.id,
+                    flow_m3h=nom_flow,
+                    label=f"{prefix}{term_count}",
+                )
+                if self.on_create_node:
+                    self.on_create_node(node)
+                self._add_node_item(node, sys_obj.color_hex)
+            self.status_hint.emit(f"Размещён элемент {term.model_name} (L={nom_flow:.0f} м³/ч).")
+            self.network_changed.emit()
+            event.acceptProposedAction()
+            return
+        if category == "fan":
+            fan = self.catalog_repo.get_fan(catalog_id)
+            if fan is None:
+                return
+            # Отпустили на трубу: вентилятор встаёт посреди трубы
+            hit_duct = self._duct_under_point(pos.x(), pos.y())
+            if hit_duct is not None:
+                if self._drop_inline_fan(fan, hit_duct, pos):
+                    event.acceptProposedAction()
+                else:
+                    event.ignore()
+                return
+            existing_fan = next(
+                (
+                    it.node
+                    for it in self._node_items.values()
+                    if it.node.system_id == sys_obj.id and it.node.node_type == NodeType.FAN
+                ),
+                None,
+            )
+            # Свободный вентилятор без труб переставляем на новое место
+            if (
+                existing_fan is not None
+                and not self.incident_ducts(existing_fan.id)
+                and math.hypot(existing_fan.x_mm - x_mm, existing_fan.y_mm - y_mm) > 300.0
+            ):
+                self._remove_node_only(existing_fan)
+                existing_fan = None
+            if existing_fan is not None:
+                existing_fan.fan_catalog_id = fan.id
+                existing_fan.label = f"{sys_obj.code} ({fan.model_name})"
+                if self.on_update_node:
+                    self.on_update_node(existing_fan)
+                self._node_items[existing_fan.id].refresh_label()  # type: ignore[index]
+            else:
+                node = NetworkNode(
+                    system_id=sys_obj.id,
+                    node_type=NodeType.FAN,
+                    x_mm=x_mm,
+                    y_mm=y_mm,
+                    fan_catalog_id=fan.id,
+                    label=f"{sys_obj.code} ({fan.model_name})",
+                )
+                if self.on_create_node:
+                    self.on_create_node(node)
+                self._add_node_item(node, sys_obj.color_hex)
+            sys_obj.fan_catalog_id = fan.id
+            if self.on_update_system:
+                self.on_update_system(sys_obj)
+            self.status_hint.emit(f"Назначен вентилятор {fan.model_name} на систему {sys_obj.code}.")
+            self.network_changed.emit()
+            event.acceptProposedAction()
+    def keyPressEvent(self, event: QKeyEvent) -> None:
+        if event.key() == Qt.Key.Key_Escape:
+            self._cancel_active_operation()
+            self.set_tool_mode(ToolMode.SELECT)
+            event.accept()
+            return
+        if event.key() in (Qt.Key.Key_Delete, Qt.Key.Key_Backspace) and self.tool_mode == ToolMode.SELECT:
+            self.delete_selected_items()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+    def delete_selected_items(self) -> None:
+        """Delete selected duct segments and/or nodes (cascading attached segments).
+        Глушитель при удалении не рвёт трубу: две трубы склеиваются обратно в одну.
+        """
+        selected = list(self.selectedItems())
+        if not selected:
+            return
+        for item in selected:
+            if isinstance(item, DuctGraphicsItem):
+                seg_id = item.segment.id
+                self.removeItem(item)
+                if seg_id is not None:
+                    self._duct_items.pop(seg_id, None)
+                    if self.on_delete_segment:
+                        self.on_delete_segment(seg_id)
+        for item in selected:
+            if isinstance(item, NodeGraphicsItem):
+                if item.node.node_type == NodeType.SILENCER and self._remove_silencer_merge(item):
+                    continue
+                node_id = item.node.id
+                # Remove any attached duct graphics items first
+                attached = [
+                    d_it for d_it in list(self._duct_items.values())
+                    if d_it.segment.start_node_id == node_id or d_it.segment.end_node_id == node_id
+                ]
+                for d_it in attached:
+                    self.removeItem(d_it)
+                    if d_it.segment.id is not None:
+                        self._duct_items.pop(d_it.segment.id, None)
+                        if self.on_delete_segment:
+                            self.on_delete_segment(d_it.segment.id)
+                self.removeItem(item)
+                if node_id is not None:
+                    self._node_items.pop(node_id, None)
+                    if self.on_delete_node:
+                        self.on_delete_node(node_id)
+        self.bump_topology()
+        self.network_changed.emit()
+        self.status_hint.emit("Выбранные элементы удалены.")
+    def _add_node_item(self, node: NetworkNode, color_hex: str) -> None:
+        if node.id is not None:
+            if node.node_type == NodeType.ERV:
+                color_hex = ERV_COLOR_HEX
+            item = NodeGraphicsItem(node, color_hex)
+            self.addItem(item)
+            self._node_items[node.id] = item
+    def _add_duct_item(
+        self,
+        seg: DuctSegment,
+        start_node: NetworkNode,
+        end_node: NetworkNode,
+        color_hex: str,
+    ) -> None:
+        if seg.id is not None:
+            item = DuctGraphicsItem(seg, start_node, end_node, color_hex, self.render_mode)
+            self.addItem(item)
+            self._duct_items[seg.id] = item
+            self.bump_topology()

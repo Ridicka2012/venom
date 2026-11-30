@@ -1,0 +1,165 @@
+"""DDL schema for portable project files (*.hvac.sqlite)."""
+from __future__ import annotations
+import sqlite3
+PROJECT_SCHEMA_VERSION = 3
+class ProjectSchemaVersionError(Exception):
+    """Файл проекта создан другой версией программы и не может быть открыт."""
+    def __init__(self, found_version: int, expected_version: int) -> None:
+        self.found_version = found_version
+        self.expected_version = expected_version
+        super().__init__(
+            f"Версия структуры файла проекта: {found_version}, "
+            f"а программа работает с версией {expected_version}."
+        )
+PROJECT_DDL = """
+CREATE TABLE IF NOT EXISTS schema_version (
+    version INTEGER PRIMARY KEY,
+    applied_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE TABLE IF NOT EXISTS project_meta (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    project_code TEXT NOT NULL DEFAULT '01-2026-ОВ',
+    project_name TEXT NOT NULL DEFAULT 'Система вентиляции помещений',
+    object_address TEXT NOT NULL DEFAULT '',
+    stage TEXT NOT NULL DEFAULT 'Р',
+    organization TEXT NOT NULL DEFAULT 'ООО «ПроектОВиК»',
+    designer TEXT NOT NULL DEFAULT '',
+    checker TEXT NOT NULL DEFAULT '',
+    sheet_format TEXT NOT NULL DEFAULT 'A3' CHECK (sheet_format IN ('A3', 'A2', 'A1')),
+    sheet_scale_text TEXT NOT NULL DEFAULT '1:100',
+    duct_render_mode TEXT NOT NULL DEFAULT 'double_line'
+        CHECK (duct_render_mode IN ('single_line', 'double_line')),
+    allow_table_overflow_sheet INTEGER NOT NULL DEFAULT 1 CHECK (allow_table_overflow_sheet IN (0, 1))
+);
+CREATE TABLE IF NOT EXISTS underlay_plans (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL DEFAULT 'План 1 этажа',
+    image_path TEXT NOT NULL DEFAULT '',
+    image_width_px INTEGER NOT NULL DEFAULT 0,
+    image_height_px INTEGER NOT NULL DEFAULT 0,
+    calib_p1_x_px REAL NOT NULL DEFAULT 0.0,
+    calib_p1_y_px REAL NOT NULL DEFAULT 0.0,
+    calib_p2_x_px REAL NOT NULL DEFAULT 0.0,
+    calib_p2_y_px REAL NOT NULL DEFAULT 0.0,
+    calib_real_dist_mm REAL NOT NULL DEFAULT 1000.0 CHECK (calib_real_dist_mm > 0),
+    mm_per_px REAL NOT NULL DEFAULT 10.0 CHECK (mm_per_px > 0)
+);
+CREATE TABLE IF NOT EXISTS rooms (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    number TEXT NOT NULL,
+    name TEXT NOT NULL,
+    area_m2 REAL NOT NULL CHECK (area_m2 > 0),
+    height_m REAL NOT NULL CHECK (height_m > 0),
+    occupants_count INTEGER NOT NULL DEFAULT 0 CHECK (occupants_count >= 0),
+    norm_flow_per_person_m3h REAL NOT NULL DEFAULT 60.0 CHECK (norm_flow_per_person_m3h >= 0),
+    supply_rate_1h REAL NOT NULL DEFAULT 1.0 CHECK (supply_rate_1h >= 0),
+    exhaust_rate_1h REAL NOT NULL DEFAULT 1.0 CHECK (exhaust_rate_1h >= 0),
+    calc_method TEXT NOT NULL DEFAULT 'max_rate_people'
+        CHECK (calc_method IN ('by_rate', 'by_people', 'max_rate_people', 'manual')),
+    manual_supply_m3h REAL NOT NULL DEFAULT 0.0 CHECK (manual_supply_m3h >= 0),
+    manual_exhaust_m3h REAL NOT NULL DEFAULT 0.0 CHECK (manual_exhaust_m3h >= 0),
+    calc_supply_m3h REAL NOT NULL DEFAULT 0.0 CHECK (calc_supply_m3h >= 0),
+    calc_exhaust_m3h REAL NOT NULL DEFAULT 0.0 CHECK (calc_exhaust_m3h >= 0),
+    polygon_json TEXT NOT NULL DEFAULT '[]'
+);
+CREATE TABLE IF NOT EXISTS vent_systems (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    code TEXT NOT NULL UNIQUE,
+    name TEXT NOT NULL,
+    system_type TEXT NOT NULL CHECK (system_type IN ('supply', 'exhaust')),
+    color_hex TEXT NOT NULL DEFAULT '#0055FF',
+    fan_catalog_id INTEGER,
+    fan_reserve_flow_pct REAL NOT NULL DEFAULT 10.0 CHECK (fan_reserve_flow_pct >= 0),
+    fan_reserve_pressure_pct REAL NOT NULL DEFAULT 10.0 CHECK (fan_reserve_pressure_pct >= 0)
+);
+CREATE TABLE IF NOT EXISTS network_nodes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    system_id INTEGER NOT NULL REFERENCES vent_systems(id) ON DELETE CASCADE,
+    node_type TEXT NOT NULL
+        CHECK (node_type IN ('fan', 'junction', 'elbow', 'reducer', 'terminal', 'open_end',
+                             'silencer', 'collector', 'erv', 'supply_unit',
+                             'cross', 'damper', 'umbrella')),
+    x_mm REAL NOT NULL,
+    y_mm REAL NOT NULL,
+    elevation_mm REAL NOT NULL DEFAULT 2800.0,
+    rotation_deg REAL NOT NULL DEFAULT 0.0,
+    room_id INTEGER REFERENCES rooms(id) ON DELETE SET NULL,
+    fitting_catalog_id INTEGER,
+    terminal_catalog_id INTEGER,
+    fan_catalog_id INTEGER,
+    silencer_catalog_id INTEGER,
+    flow_m3h REAL NOT NULL DEFAULT 0.0 CHECK (flow_m3h >= 0),
+    zeta_override REAL CHECK (zeta_override IS NULL OR zeta_override >= 0),
+    label TEXT NOT NULL DEFAULT '',
+    width_mm REAL NOT NULL DEFAULT 0.0 CHECK (width_mm >= 0),
+    height_mm REAL NOT NULL DEFAULT 0.0 CHECK (height_mm >= 0),
+    unit_loss_pa REAL NOT NULL DEFAULT 0.0 CHECK (unit_loss_pa >= 0),
+    recovery_eff_pct REAL NOT NULL DEFAULT 70.0
+        CHECK (recovery_eff_pct >= 0 AND recovery_eff_pct <= 100),
+    heater_enabled INTEGER NOT NULL DEFAULT 0 CHECK (heater_enabled IN (0, 1)),
+    heater_type TEXT NOT NULL DEFAULT 'water' CHECK (heater_type IN ('water', 'electric')),
+    heater_power_kw REAL NOT NULL DEFAULT 0.0 CHECK (heater_power_kw >= 0),
+    heater_loss_pa REAL NOT NULL DEFAULT 50.0 CHECK (heater_loss_pa >= 0),
+    exhaust_system_id INTEGER REFERENCES vent_systems(id) ON DELETE SET NULL,
+    reducer_type TEXT NOT NULL DEFAULT 'central' CHECK (reducer_type IN ('central', 'side')),
+    reducer_flat_side TEXT NOT NULL DEFAULT 'left' CHECK (reducer_flat_side IN ('left', 'right')),
+    damper_angle_deg REAL NOT NULL DEFAULT 0.0
+        CHECK (damper_angle_deg >= 0 AND damper_angle_deg <= 90)
+);
+CREATE INDEX IF NOT EXISTS idx_network_nodes_system
+    ON network_nodes (system_id);
+CREATE INDEX IF NOT EXISTS idx_network_nodes_exhaust_system
+    ON network_nodes (exhaust_system_id);
+CREATE TABLE IF NOT EXISTS duct_segments (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    system_id INTEGER NOT NULL REFERENCES vent_systems(id) ON DELETE CASCADE,
+    start_node_id INTEGER NOT NULL REFERENCES network_nodes(id) ON DELETE CASCADE,
+    end_node_id INTEGER NOT NULL REFERENCES network_nodes(id) ON DELETE CASCADE,
+    duct_catalog_id INTEGER,
+    diameter_mm INTEGER NOT NULL CHECK (diameter_mm > 0),
+    length_mm REAL NOT NULL CHECK (length_mm > 0),
+    roughness_mm REAL NOT NULL DEFAULT 0.1 CHECK (roughness_mm >= 0),
+    flow_m3h REAL NOT NULL DEFAULT 0.0 CHECK (flow_m3h >= 0),
+    zeta_extra REAL NOT NULL DEFAULT 0.0 CHECK (zeta_extra >= 0),
+    start_port TEXT
+        CHECK (start_port IS NULL OR start_port IN ('supply', 'exhaust', 'intake', 'discharge')),
+    end_port TEXT
+        CHECK (end_port IS NULL OR end_port IN ('supply', 'exhaust', 'intake', 'discharge')),
+    CHECK (start_node_id != end_node_id)
+);
+CREATE INDEX IF NOT EXISTS idx_duct_segments_system
+    ON duct_segments (system_id);
+"""
+def read_project_schema_version(conn: sqlite3.Connection) -> int | None:
+    """Версия структуры уже существующего файла проекта; None, если файл пустой (новый)."""
+    cur = conn.execute(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'schema_version'"
+    )
+    if cur.fetchone() is None:
+        return None
+    row = conn.execute("SELECT MAX(version) FROM schema_version").fetchone()
+    if row is None or row[0] is None:
+        return None
+    return int(row[0])
+def init_project_schema(conn: sqlite3.Connection) -> None:
+    """Create project tables, default metadata row, and schema version.
+    Если файл создан другой версией программы, вызывает ProjectSchemaVersionError
+    (файл при этом не изменяется).
+    """
+    found = read_project_schema_version(conn)
+    if found is not None and found != PROJECT_SCHEMA_VERSION:
+        raise ProjectSchemaVersionError(found, PROJECT_SCHEMA_VERSION)
+    conn.executescript(PROJECT_DDL)
+    cur = conn.execute(
+        "SELECT version FROM schema_version WHERE version = ?",
+        (PROJECT_SCHEMA_VERSION,),
+    )
+    if cur.fetchone() is None:
+        conn.execute(
+            "INSERT INTO schema_version (version) VALUES (?)",
+            (PROJECT_SCHEMA_VERSION,),
+        )
+    cur_meta = conn.execute("SELECT id FROM project_meta WHERE id = 1")
+    if cur_meta.fetchone() is None:
+        conn.execute("INSERT INTO project_meta (id) VALUES (1)")
+    conn.commit()

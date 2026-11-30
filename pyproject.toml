@@ -1,0 +1,36 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "hvac-cad-mvp"
+version = "0.1.0"
+description = "HVAC CAD MVP — Проектирование и аэродинамический расчёт систем вентиляции (СП 60.13330.2020 / ГОСТ Р 21.101-2020)"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "PySide6-Essentials>=6.6",
+    "reportlab>=4.0",
+    "ezdxf>=1.1",
+    "openpyxl>=3.1",
+    "Pillow>=10.0",
+    "numpy>=1.26",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+]
+
+[project.gui-scripts]
+hvac-cad = "hvac_cad.main:main"
+
+[tool.setuptools]
+package-dir = {"" = "app/src"}
+
+[tool.setuptools.packages.find]
+where = ["app/src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["app/src"]
+testpaths = ["tests"]

@@ -1,0 +1,30 @@
+# Byte-compiled / caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Virtual environments & embedded portable runtime
+.venv/
+venv/
+env/
+runtime/
+
+# Build / release outputs
+build/
+dist/
+release/
+*.egg-info/
+project_dump/
+
+# Logs & local databases / scratch projects
+*.log
+*.db
+*.sqlite
+*.hvac.sqlite
+
+# OS files
+.DS_Store
+Thumbs.db

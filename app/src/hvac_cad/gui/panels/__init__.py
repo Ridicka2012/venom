@@ -1,0 +1,1 @@
+"""GUI dock panels subpackage."""

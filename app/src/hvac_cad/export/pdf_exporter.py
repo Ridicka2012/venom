@@ -1,0 +1,1374 @@
+"""Vector PDF (ReportLab) and high-resolution PNG (Pillow) project sheet exporter."""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+from pathlib import Path
+
+from PIL import Image, ImageDraw
+from reportlab.lib import colors
+from reportlab.lib.units import mm
+from reportlab.lib.utils import ImageReader
+from reportlab.pdfgen.canvas import Canvas
+
+from hvac_cad.config import EXHAUST_COLOR_HEX, SUPPLY_COLOR_HEX
+from hvac_cad.db.catalog_repo import CatalogRepository
+from hvac_cad.domain.enums import BOX_NODE_TYPES, DuctRenderMode, NodeType, SystemType
+from hvac_cad.domain.project_models import NetworkNode, ProjectData, VentSystem
+from hvac_cad.export.duct_layout import (
+    DuctLayout,
+    build_box_layout,
+    build_duct_layouts,
+    build_fitting_geometries,
+    build_reducer_geometries,
+)
+from hvac_cad.export.fonts import get_pil_font, register_cyrillic_fonts
+from hvac_cad.export.gost_stamp import (
+    STAMP_HEIGHT_MM,
+    STAMP_WIDTH_MM,
+    SheetFrameGeometry,
+    draw_gost_frame_and_stamp_pdf,
+    get_sheet_frame_geometry,
+)
+from hvac_cad.export.silencers import SilencerGeometry, build_silencer_geometry
+from hvac_cad.export.specification import (
+    RoomExplicationRow,
+    SpecRow,
+    build_equipment_specification,
+    build_room_explication,
+)
+from hvac_cad.gui.scene.box_geometry import box_rect, box_size, segment_end_points
+from hvac_cad.gui.scene.fitting_geometry import FittingGeometry
+from hvac_cad.gui.scene.reducer_geometry import (
+    ReducerGeometry,
+    reducer_callout_points,
+    reducer_callout_text,
+)
+
+# Нижний предел ширины воздуховода на листе, мм. Всё, что шире, рисуется в реальный размер
+# (Ø160, Ø125, Ø100 различаются); предел нужен только чтобы совсем тонкая труба не пропала.
+MIN_DUCT_SHEET_WIDTH_MM = 0.6
+
+# Цвет ПВУ (как на экране); коллектор и приточная установка берут цвет своей системы.
+ERV_COLOR_HEX = "#3A3A3A"
+
+# Сноска перехода на листе: длина наклонной линии и запас полки, мм.
+CALLOUT_LEADER_SHEET_MM = 5.0
+CALLOUT_SHELF_PAD_SHEET_MM = 1.0
+
+# Толщина контура стенок трубы и перехода в PDF, мм.
+WALL_LINE_SHEET_MM = 0.2
+
+# Толщина линий стыков тройника/крестовины на листе, мм.
+FITTING_JOINT_SHEET_MM = 0.3
+
+# Наименьшая полудлина чёрточки стыка в однолинейном режиме на листе, мм.
+FITTING_TICK_MIN_SHEET_MM = 1.0
+
+
+@dataclass(slots=True)
+class _PlanTransform:
+    world_min_x: float
+    world_min_y: float
+    world_w: float
+    world_h: float
+    box_left_mm: float
+    box_bottom_mm: float
+    box_w_mm: float
+    box_h_mm: float
+    scale_mm_per_world_mm: float
+
+    def _offsets(self) -> tuple[float, float]:
+        drawn_w = self.world_w * self.scale_mm_per_world_mm
+        drawn_h = self.world_h * self.scale_mm_per_world_mm
+        offset_x = self.box_left_mm + (self.box_w_mm - drawn_w) / 2.0
+        offset_top = self.box_bottom_mm + self.box_h_mm - (self.box_h_mm - drawn_h) / 2.0
+        return offset_x, offset_top
+
+    def to_sheet_mm(self, wx: float, wy: float) -> tuple[float, float]:
+        """Convert world mm (Y-down) to ReportLab sheet mm (Y-up)."""
+        offset_x, offset_top = self._offsets()
+        sx = offset_x + (wx - self.world_min_x) * self.scale_mm_per_world_mm
+        sy = offset_top - (wy - self.world_min_y) * self.scale_mm_per_world_mm
+        return (sx, sy)
+
+    def from_sheet_mm(self, sx: float, sy: float) -> tuple[float, float]:
+        """Обратное преобразование: лист (мм, Y вверх) -> мир (мм, Y вниз)."""
+        offset_x, offset_top = self._offsets()
+        wx = (sx - offset_x) / self.scale_mm_per_world_mm + self.world_min_x
+        wy = (offset_top - sy) / self.scale_mm_per_world_mm + self.world_min_y
+        return (wx, wy)
+
+
+def _compute_world_bounds(
+    project: ProjectData,
+    sil_geo: SilencerGeometry,
+) -> tuple[float, float, float, float]:
+    """Границы чертежа по самой трассе (узлы, глушители, боксы); подложка не учитывается."""
+    xs: list[float] = []
+    ys: list[float] = []
+    for n in project.nodes:
+        xs.append(n.x_mm)
+        ys.append(n.y_mm)
+        if n.node_type == NodeType.SILENCER:
+            for px, py in sil_geo.corners(n):
+                xs.append(px)
+                ys.append(py)
+        elif n.node_type in BOX_NODE_TYPES:
+            bx0, by0, bx1, by1 = box_rect(n)
+            xs.extend([bx0, bx1])
+            ys.extend([by0 - 300.0, by1])  # запас сверху под название бокса
+    if not xs or not ys:
+        for u in project.underlays:
+            if u.image_width_px > 0 and u.image_height_px > 0:
+                xs.extend([0.0, u.image_width_px * u.mm_per_px])
+                ys.extend([0.0, u.image_height_px * u.mm_per_px])
+    if not xs or not ys:
+        return (0.0, 0.0, 10000.0, 8000.0)
+    min_x, max_x = min(xs), max(xs)
+    min_y, max_y = min(ys), max(ys)
+    pad_x = max(600.0, (max_x - min_x) * 0.05)
+    pad_y = max(600.0, (max_y - min_y) * 0.05)
+    w = max(1000.0, (max_x - min_x) + 2 * pad_x)
+    h = max(1000.0, (max_y - min_y) + 2 * pad_y)
+    return (min_x - pad_x, min_y - pad_y, w, h)
+
+
+def _build_plan_transform(
+    project: ProjectData,
+    geom: SheetFrameGeometry,
+    reserve_right_col_mm: float,
+    sil_geo: SilencerGeometry,
+) -> _PlanTransform:
+    wx0, wy0, ww, wh = _compute_world_bounds(project, sil_geo)
+    box_left = geom.frame_left_mm + 4.0
+    box_bottom = geom.frame_bottom_mm + 4.0
+    box_w = max(80.0, geom.frame_width_mm - reserve_right_col_mm - 10.0)
+    box_h = geom.frame_height_mm - 12.0
+    scale = min(box_w / ww, box_h / wh)
+    return _PlanTransform(
+        world_min_x=wx0,
+        world_min_y=wy0,
+        world_w=ww,
+        world_h=wh,
+        box_left_mm=box_left,
+        box_bottom_mm=box_bottom,
+        box_w_mm=box_w,
+        box_h_mm=box_h,
+        scale_mm_per_world_mm=scale,
+    )
+
+
+def _system_color_hex(sys_obj: VentSystem | None) -> str:
+    if sys_obj is None:
+        return SUPPLY_COLOR_HEX
+    if sys_obj.color_hex:
+        return sys_obj.color_hex
+    return SUPPLY_COLOR_HEX if sys_obj.system_type == SystemType.SUPPLY else EXHAUST_COLOR_HEX
+
+
+def _box_color_hex(node: NetworkNode, systems_by_id: dict) -> str:
+    """Цвет бокса: ПВУ — тёмно-серый, остальные — цвет системы."""
+    if node.node_type == NodeType.ERV:
+        return ERV_COLOR_HEX
+    return _system_color_hex(systems_by_id.get(node.system_id))
+
+
+def _hex_to_rgb(col_hex: str) -> tuple[int, int, int]:
+    return (int(col_hex[1:3], 16), int(col_hex[3:5], 16), int(col_hex[5:7], 16))
+
+
+def _incident_counts(layouts) -> dict:
+    """Сколько участков подходит к каждому узлу (по раскладке воздуховодов)."""
+    counts: dict = {}
+    for lay in layouts:
+        seg = lay.segment
+        counts[seg.start_node_id] = counts.get(seg.start_node_id, 0) + 1
+        counts[seg.end_node_id] = counts.get(seg.end_node_id, 0) + 1
+    return counts
+
+
+def _trim_for_reducers(seg, pts, red_by_node: dict):
+    """Обрезать отрезок участка по концам переходов (на половину длины перехода)."""
+    if pts is None or not red_by_node:
+        return pts
+    (ax, ay), (bx, by) = pts
+    dx = bx - ax
+    dy = by - ay
+    dist = math.hypot(dx, dy)
+    if dist < 1e-6:
+        return pts
+    ux = dx / dist
+    uy = dy / dist
+    g_start = red_by_node.get(seg.start_node_id)
+    g_end = red_by_node.get(seg.end_node_id)
+    limit = dist * (0.45 if (g_start is not None and g_end is not None) else 0.9)
+    if g_start is not None:
+        t = min(g_start.length_mm / 2.0, limit)
+        ax += ux * t
+        ay += uy * t
+    if g_end is not None:
+        t = min(g_end.length_mm / 2.0, limit)
+        bx -= ux * t
+        by -= uy * t
+    return ((ax, ay), (bx, by))
+
+
+def _single_line_points(
+    seg,
+    nodes_by_id: dict,
+    sil_geo: SilencerGeometry,
+    red_by_node: dict | None = None,
+):
+    """Концы участка для однолинейного режима: у бокса — на его краю, у глушителя и перехода — обрезанные."""
+    sn = nodes_by_id.get(seg.start_node_id)
+    en = nodes_by_id.get(seg.end_node_id)
+    if (
+        sn is not None
+        and en is not None
+        and (sn.node_type in BOX_NODE_TYPES or en.node_type in BOX_NODE_TYPES)
+    ):
+        pts = segment_end_points(sn, en, seg.start_port, seg.end_port)
+    else:
+        pts = sil_geo.trimmed_points(seg)
+    return _trim_for_reducers(seg, pts, red_by_node or {})
+
+
+def _reducer_polygon(g: ReducerGeometry, min_d_mm: float) -> list[tuple[float, float]]:
+    """Четыре угла трапеции перехода (мир, мм); при очень мелком масштабе расширяется до минимальной ширины."""
+    poly = [(float(p[0]), float(p[1])) for p in g.polygon]
+    if min_d_mm <= 0.0 or len(poly) != 4:
+        return poly
+    fb = max(1.0, min_d_mm / g.big_d) if g.big_d > 0 else 1.0
+    fs = max(1.0, min_d_mm / g.small_d) if g.small_d > 0 else 1.0
+    if fb == 1.0 and fs == 1.0:
+        return poly
+    bp, sp, sm, bm = poly
+
+    def widen(a, b, f):
+        mx = (a[0] + b[0]) / 2.0
+        my = (a[1] + b[1]) / 2.0
+        return (
+            (mx + (a[0] - mx) * f, my + (a[1] - my) * f),
+            (mx + (b[0] - mx) * f, my + (b[1] - my) * f),
+        )
+
+    bp2, bm2 = widen(bp, bm, fb)
+    sp2, sm2 = widen(sp, sm, fs)
+    return [bp2, sp2, sm2, bm2]
+
+
+def _reducer_axis_ends(g: ReducerGeometry) -> tuple[tuple[float, float], tuple[float, float]]:
+    """Середины торцов трапеции: большой и малый (для оси в однолинейном режиме)."""
+    bp, sp, sm, bm = [(float(p[0]), float(p[1])) for p in g.polygon]
+    big_mid = ((bp[0] + bm[0]) / 2.0, (bp[1] + bm[1]) / 2.0)
+    small_mid = ((sp[0] + sm[0]) / 2.0, (sp[1] + sm[1]) / 2.0)
+    return big_mid, small_mid
+
+
+def _fitting_joint_lines(
+    geo: FittingGeometry,
+    scale: float,
+    single_line: bool,
+) -> list[tuple[tuple[float, float], tuple[float, float]]]:
+    """Линии стыков тройника/крестовины в мм плана.
+
+    В однолинейном режиме чёрточки на мелком листе растягиваются до минимальной
+    видимой длины (FITTING_TICK_MIN_SHEET_MM на листе), иначе их не видно на линии трубы.
+    """
+    min_half = FITTING_TICK_MIN_SHEET_MM / scale if (single_line and scale > 0.0) else 0.0
+    out: list[tuple[tuple[float, float], tuple[float, float]]] = []
+    for p1, p2 in geo.joints:
+        dx = p2[0] - p1[0]
+        dy = p2[1] - p1[1]
+        ln = math.hypot(dx, dy)
+        if ln < 1e-9:
+            continue
+        ux = dx / ln
+        uy = dy / ln
+        half = max(ln / 2.0, min_half)
+        mx = (p1[0] + p2[0]) / 2.0
+        my = (p1[1] + p2[1]) / 2.0
+        out.append(
+            (
+                (mx - ux * half, my - uy * half),
+                (mx + ux * half, my + uy * half),
+            )
+        )
+    return out
+
+
+def _callout_sheet_points(
+    g: ReducerGeometry,
+    tf: _PlanTransform,
+    text_w_mm: float,
+) -> tuple[tuple[float, float], tuple[float, float], tuple[float, float]]:
+    """Точки сноски перехода в миллиметрах листа (Y вверх): начало, излом, конец полки."""
+    scale = tf.scale_mm_per_world_mm
+    leader_world = CALLOUT_LEADER_SHEET_MM / scale
+    shelf_world = (text_w_mm + CALLOUT_SHELF_PAD_SHEET_MM) / scale
+    p0, p1, p2 = reducer_callout_points(g, leader_world, shelf_world)
+    return (
+        tf.to_sheet_mm(p0[0], p0[1]),
+        tf.to_sheet_mm(p1[0], p1[1]),
+        tf.to_sheet_mm(p2[0], p2[1]),
+    )
+
+
+def _box_amp_sheet_mm(node: NetworkNode, scale: float) -> float:
+    """Половина размаха зигзага нагревателя на листе, мм (как в items.py)."""
+    _w, h = box_size(node)
+    return max(20.0, min(h * 0.05, 50.0)) * scale
+
+
+def _pick_segment_label(
+    seg,
+    avail_mm: float,
+    text_width_mm,
+    side: bool,
+) -> str | None:
+    """Выбрать подпись участка, которая помещается на видимой части трубы."""
+    full = f"Ø{seg.diameter_mm}"
+    if seg.flow_m3h > 0:
+        full += f" ({seg.flow_m3h:.0f} м³/ч)"
+    short = f"Ø{seg.diameter_mm}"
+    for txt in (full, short):
+        need = 3.0 if side else text_width_mm(txt) + 1.5
+        if avail_mm >= need:
+            return txt
+    return None
+
+
+def _draw_pdf_table(
+    c: Canvas,
+    x_mm: float,
+    y_top_mm: float,
+    col_widths_mm: list[float],
+    headers: list[str],
+    rows: list[list[str]],
+    title: str,
+    font_reg: str,
+    font_bold: str,
+    row_h_mm: float = 5.2,
+) -> float:
+    """Draw a GOST-styled table downward from y_top_mm; returns ending bottom y_mm."""
+    total_w = sum(col_widths_mm)
+    c.saveState()
+    c.setFillColor(colors.black)
+    c.setFont(font_bold, 8.0)
+    c.drawString(x_mm * mm, (y_top_mm + 1.5) * mm, title)
+
+    cur_y = y_top_mm
+    # Header
+    c.setStrokeColor(colors.black)
+    c.setLineWidth(0.35 * mm)
+    c.setFillColor(colors.Color(0.93, 0.94, 0.96))
+    c.rect(x_mm * mm, (cur_y - row_h_mm) * mm, total_w * mm, row_h_mm * mm, fill=1, stroke=1)
+    c.setFillColor(colors.black)
+    c.setFont(font_bold, 6.2)
+    cx = x_mm
+    for idx, (hdr, cw) in enumerate(zip(headers, col_widths_mm)):
+        if idx > 0:
+            c.line(cx * mm, cur_y * mm, cx * mm, (cur_y - row_h_mm) * mm)
+        c.drawCentredString((cx + cw / 2.0) * mm, (cur_y - row_h_mm + 1.6) * mm, hdr)
+        cx += cw
+    cur_y -= row_h_mm
+
+    # Data rows
+    c.setFont(font_reg, 6.0)
+    for row in rows:
+        c.rect(x_mm * mm, (cur_y - row_h_mm) * mm, total_w * mm, row_h_mm * mm, fill=0, stroke=1)
+        cx = x_mm
+        for idx, (val, cw) in enumerate(zip(row, col_widths_mm)):
+            if idx > 0:
+                c.line(cx * mm, cur_y * mm, cx * mm, (cur_y - row_h_mm) * mm)
+            text = str(val)
+            max_chars = max(3, int(cw / 1.45))
+            if len(text) > max_chars:
+                text = text[: max_chars - 1] + "…"
+            c.drawString((cx + 1.0) * mm, (cur_y - row_h_mm + 1.5) * mm, text)
+            cx += cw
+        cur_y -= row_h_mm
+    c.restoreState()
+    return cur_y
+
+
+def _pdf_poly_path(c: Canvas, pts_sheet: list[tuple[float, float]], close: bool):
+    path = c.beginPath()
+    path.moveTo(pts_sheet[0][0] * mm, pts_sheet[0][1] * mm)
+    for p in pts_sheet[1:]:
+        path.lineTo(p[0] * mm, p[1] * mm)
+    if close:
+        path.close()
+    return path
+
+
+def _draw_silencer_pdf(
+    c: Canvas,
+    node: NetworkNode,
+    sil_geo: SilencerGeometry,
+    tf: _PlanTransform,
+    col,
+    font_bold: str,
+) -> None:
+    """Шумоглушитель: прямоугольник с фланцами и двумя перегородками, подпись сверху."""
+    corners = [tf.to_sheet_mm(px, py) for px, py in sil_geo.corners(node)]
+    c.saveState()
+    path = _pdf_poly_path(c, corners, True)
+    c.setFillColor(colors.white)
+    c.setStrokeColor(col)
+    c.setLineWidth(0.35 * mm)
+    c.drawPath(path, stroke=1, fill=1)
+    c.setFillColor(colors.Color(col.red, col.green, col.blue, alpha=0.12))
+    c.drawPath(path, stroke=0, fill=1)
+    c.setLineWidth(0.25 * mm)
+    for (ax, ay), (bx, by) in sil_geo.flange_lines(node):
+        p1 = tf.to_sheet_mm(ax, ay)
+        p2 = tf.to_sheet_mm(bx, by)
+        c.line(p1[0] * mm, p1[1] * mm, p2[0] * mm, p2[1] * mm)
+    c.setLineWidth(0.2 * mm)
+    for (ax, ay), (bx, by) in sil_geo.baffle_lines(node):
+        p1 = tf.to_sheet_mm(ax, ay)
+        p2 = tf.to_sheet_mm(bx, by)
+        c.line(p1[0] * mm, p1[1] * mm, p2[0] * mm, p2[1] * mm)
+    nx, _ny = tf.to_sheet_mm(node.x_mm, node.y_mm)
+    top = max(p[1] for p in corners)
+    c.setFillColor(colors.black)
+    c.setFont(font_bold, 5.5)
+    c.drawCentredString(nx * mm, (top + 1.2) * mm, sil_geo.label_text(node))
+    c.restoreState()
+
+
+def _draw_reducer_pdf(
+    c: Canvas,
+    g: ReducerGeometry,
+    tf: _PlanTransform,
+    col,
+    single_line: bool,
+    min_d_mm: float,
+) -> None:
+    """Переход между диаметрами: трапеция (в однолинейном режиме — узкая, с осью по центру)."""
+    poly = _reducer_polygon(g, 0.0 if single_line else min_d_mm)
+    pts = [tf.to_sheet_mm(px, py) for px, py in poly]
+    c.saveState()
+    path = _pdf_poly_path(c, pts, True)
+    c.setFillColor(colors.white)
+    c.drawPath(path, stroke=0, fill=1)
+    c.setFillColor(colors.Color(col.red, col.green, col.blue, alpha=0.18))
+    c.drawPath(path, stroke=0, fill=1)
+    c.setStrokeColor(col)
+    c.setLineWidth(0.25 * mm if single_line else WALL_LINE_SHEET_MM * mm)
+    c.drawPath(path, stroke=1, fill=0)
+    if single_line:
+        big_mid, small_mid = _reducer_axis_ends(g)
+        a = tf.to_sheet_mm(*big_mid)
+        b = tf.to_sheet_mm(*small_mid)
+        c.setLineWidth(0.6 * mm)
+        c.line(a[0] * mm, a[1] * mm, b[0] * mm, b[1] * mm)
+    c.restoreState()
+
+
+def _draw_fitting_pdf(
+    c: Canvas,
+    g: FittingGeometry,
+    tf: _PlanTransform,
+    col,
+    single_line: bool,
+) -> None:
+    """Тройник или крестовина: тонкие поперечные линии стыков на трубах."""
+    c.saveState()
+    c.setStrokeColor(col)
+    c.setLineWidth(FITTING_JOINT_SHEET_MM * mm)
+    c.setLineCap(0)
+    for p, q in _fitting_joint_lines(g, tf.scale_mm_per_world_mm, single_line):
+        p1 = tf.to_sheet_mm(*p)
+        p2 = tf.to_sheet_mm(*q)
+        c.line(p1[0] * mm, p1[1] * mm, p2[0] * mm, p2[1] * mm)
+    c.restoreState()
+
+
+def _draw_reducer_callout_pdf(
+    c: Canvas,
+    g: ReducerGeometry,
+    tf: _PlanTransform,
+    font_bold: str,
+) -> None:
+    """Сноска перехода: тонкая линия 45°, полка и подпись «Переход Ø…/Ø…»."""
+    text = reducer_callout_text(g)
+    size_pt = 5.0
+    text_w = c.stringWidth(text, font_bold, size_pt) / mm
+    p0, p1, p2 = _callout_sheet_points(g, tf, text_w)
+    c.saveState()
+    c.setStrokeColor(colors.black)
+    c.setFillColor(colors.black)
+    c.setLineWidth(0.2 * mm)
+    c.line(p0[0] * mm, p0[1] * mm, p1[0] * mm, p1[1] * mm)
+    c.line(p1[0] * mm, p1[1] * mm, p2[0] * mm, p2[1] * mm)
+    c.circle(p0[0] * mm, p0[1] * mm, 0.35 * mm, stroke=0, fill=1)
+    c.setFont(font_bold, size_pt)
+    c.drawString((p1[0] + 0.5) * mm, (p1[1] + 0.6) * mm, text)
+    c.restoreState()
+
+
+def _draw_box_pdf(
+    c: Canvas,
+    node: NetworkNode,
+    tf: _PlanTransform,
+    col,
+    font_reg: str,
+    font_bold: str,
+) -> None:
+    """Коллектор, ПВУ, приточная установка: рамка, внутренние линии, зигзаг, подписи."""
+    lay = build_box_layout(node)
+    if lay is None:
+        return
+    scale = tf.scale_mm_per_world_mm
+    x0, y0, x1, y1 = lay.rect
+    sa = tf.to_sheet_mm(x0, y0)
+    sb = tf.to_sheet_mm(x1, y1)
+    left = min(sa[0], sb[0])
+    bottom = min(sa[1], sb[1])
+    width = abs(sb[0] - sa[0])
+    height = abs(sb[1] - sa[1])
+
+    c.saveState()
+    # Рамка: белая подложка, тонировка, контур
+    c.setFillColor(colors.white)
+    c.rect(left * mm, bottom * mm, width * mm, height * mm, stroke=0, fill=1)
+    c.setFillColor(colors.Color(col.red, col.green, col.blue, alpha=0.16))
+    c.rect(left * mm, bottom * mm, width * mm, height * mm, stroke=0, fill=1)
+    c.setStrokeColor(col)
+    c.setLineWidth(0.35 * mm)
+    c.rect(left * mm, bottom * mm, width * mm, height * mm, stroke=1, fill=0)
+
+    # Внутренние линии (потоки, крест теплообменника, внутренняя рамка коллектора)
+    c.setLineWidth(0.2 * mm)
+    for p, q in lay.lines:
+        p1 = tf.to_sheet_mm(*p)
+        p2 = tf.to_sheet_mm(*q)
+        c.line(p1[0] * mm, p1[1] * mm, p2[0] * mm, p2[1] * mm)
+
+    # Вентилятор (кружок)
+    for (cx, cy), rad in lay.circles:
+        sx, sy = tf.to_sheet_mm(cx, cy)
+        c.setFillColor(colors.white)
+        c.circle(sx * mm, sy * mm, rad * scale * mm, stroke=1, fill=1)
+
+    # Стрелки и треугольник вентилятора
+    c.setFillColor(col)
+    for poly in lay.polygons:
+        pts = [tf.to_sheet_mm(px, py) for px, py in poly]
+        c.drawPath(_pdf_poly_path(c, pts, True), stroke=0, fill=1)
+
+    # Зигзаг нагревателя
+    c.setLineWidth(0.3 * mm)
+    for pl in lay.polylines:
+        pts = [tf.to_sheet_mm(px, py) for px, py in pl]
+        c.drawPath(_pdf_poly_path(c, pts, False), stroke=1, fill=0)
+
+    # Подписи
+    amp_mm = _box_amp_sheet_mm(node, scale)
+    c.setFillColor(colors.black)
+    for idx, lab in enumerate(lay.labels):
+        ax, ay = tf.to_sheet_mm(*lab.anchor)
+        is_title = idx == 0
+        is_heater = lab.align == "center"
+        font = font_bold if is_title else font_reg
+        size_pt = 5.8 if is_title else 4.6
+        if not is_title:
+            avail_mm = lab.room_mm * scale
+            text_w = c.stringWidth(lab.text, font, size_pt) / mm
+            if text_w > avail_mm:
+                size_pt = size_pt * avail_mm / max(text_w, 1e-6)
+                if size_pt < 3.2:
+                    continue
+        c.setFont(font, size_pt)
+        if is_title:
+            c.drawString(ax * mm, (ay + 0.8) * mm, lab.text)
+        elif is_heater:
+            c.drawCentredString(ax * mm, (ay - amp_mm - 1.8) * mm, lab.text)
+        elif lab.align == "right":
+            c.drawRightString(ax * mm, (ay + 0.5) * mm, lab.text)
+        else:
+            c.drawString(ax * mm, (ay + 0.5) * mm, lab.text)
+    c.restoreState()
+
+
+def _draw_layout_pdf(c: Canvas, lay: DuctLayout, tf: _PlanTransform, col) -> None:
+    """Воздуховод двумя линиями: отводы дугами, врезки тройников, гибкие — волнистые."""
+    c.saveState()
+    fill = colors.Color(col.red, col.green, col.blue, alpha=0.18)
+    c.setFillColor(fill)
+    for poly in lay.bodies:
+        pts = [tf.to_sheet_mm(px, py) for px, py in poly]
+        c.drawPath(_pdf_poly_path(c, pts, True), stroke=0, fill=1)
+    for arc in lay.arcs:
+        ring = arc.outer_pts + list(reversed(arc.inner_pts))
+        pts = [tf.to_sheet_mm(px, py) for px, py in ring]
+        c.drawPath(_pdf_poly_path(c, pts, True), stroke=0, fill=1)
+    c.setStrokeColor(col)
+    c.setLineWidth(WALL_LINE_SHEET_MM * mm)
+    for p, q in lay.walls:
+        p1 = tf.to_sheet_mm(*p)
+        p2 = tf.to_sheet_mm(*q)
+        c.line(p1[0] * mm, p1[1] * mm, p2[0] * mm, p2[1] * mm)
+    for pl in lay.polylines:
+        pts = [tf.to_sheet_mm(px, py) for px, py in pl]
+        c.drawPath(_pdf_poly_path(c, pts, False), stroke=1, fill=0)
+    for arc in lay.arcs:
+        for line_pts in (arc.outer_pts, arc.inner_pts):
+            pts = [tf.to_sheet_mm(px, py) for px, py in line_pts]
+            c.drawPath(_pdf_poly_path(c, pts, False), stroke=1, fill=0)
+    c.restoreState()
+
+
+def _draw_plan_vector_pdf(
+    c: Canvas,
+    project: ProjectData,
+    tf: _PlanTransform,
+    font_reg: str,
+    font_bold: str,
+    sil_geo: SilencerGeometry,
+) -> None:
+    """Draw underlay, ducts, GOST equipment symbols, and callouts onto PDF canvas."""
+    c.saveState()
+
+    # 1. Подложка (обрезается по полю чертежа)
+    c.saveState()
+    clip = c.beginPath()
+    clip.rect(tf.box_left_mm * mm, tf.box_bottom_mm * mm, tf.box_w_mm * mm, tf.box_h_mm * mm)
+    c.clipPath(clip, stroke=0, fill=0)
+    for u in project.underlays:
+        if u.image_path and Path(u.image_path).is_file():
+            img_w_world = (u.image_width_px or 1000) * u.mm_per_px
+            img_h_world = (u.image_height_px or 1000) * u.mm_per_px
+            x0, y_top = tf.to_sheet_mm(0.0, 0.0)
+            x1, y_bot = tf.to_sheet_mm(img_w_world, img_h_world)
+            try:
+                c.drawImage(
+                    ImageReader(u.image_path),
+                    x0 * mm,
+                    y_bot * mm,
+                    width=(x1 - x0) * mm,
+                    height=(y_top - y_bot) * mm,
+                    preserveAspectRatio=False,
+                    mask="auto",
+                )
+            except Exception:
+                pass
+    c.restoreState()
+
+    systems_by_id = {s.id: s for s in project.systems if s.id is not None}
+    nodes_by_id = {n.id: n for n in project.nodes if n.id is not None}
+    min_d_mm = MIN_DUCT_SHEET_WIDTH_MM / tf.scale_mm_per_world_mm
+    layouts = build_duct_layouts(project, sil_geo, min_d_mm)
+    incident = _incident_counts(layouts)
+    single_line = project.meta.duct_render_mode != DuctRenderMode.DOUBLE_LINE
+    red_geos = build_reducer_geometries(project, single_line)
+    red_by_node = {g.node_id: g for g in red_geos}
+    # Стыки тройников и крестовин. В однолинейном режиме трубы рисуются по реальным
+    # координатам узлов, поэтому и стыки считаем без визуальных сдвигов.
+    try:
+        fit_geos = build_fitting_geometries(
+            project,
+            single_line,
+            0.0 if single_line else min_d_mm,
+        )
+    except Exception:
+        fit_geos = {}
+
+    # 2. Воздуховоды
+    for lay in layouts:
+        seg = lay.segment
+        col = colors.HexColor(_system_color_hex(systems_by_id.get(seg.system_id)))
+        if single_line:
+            trimmed = _single_line_points(seg, nodes_by_id, sil_geo, red_by_node)
+            if trimmed is not None:
+                (ax1, ay1), (ax2, ay2) = trimmed
+                s1 = tf.to_sheet_mm(ax1, ay1)
+                s2 = tf.to_sheet_mm(ax2, ay2)
+                c.setStrokeColor(col)
+                c.setLineWidth(0.6 * mm)
+                c.line(s1[0] * mm, s1[1] * mm, s2[0] * mm, s2[1] * mm)
+        else:
+            _draw_layout_pdf(c, lay, tf, col)
+
+        # Подпись над трубой (если помещается)
+        font_size = 5.5
+        c.setFont(font_bold, font_size)
+        nxn, nyn = lay.label_normal
+        side = abs(nxn) > 0.7
+        txt = _pick_segment_label(
+            seg,
+            lay.label_len_mm * tf.scale_mm_per_world_mm,
+            lambda t: c.stringWidth(t, font_bold, font_size) / mm,
+            side,
+        )
+        if txt is not None:
+            mx, my = tf.to_sheet_mm(*lay.label_mid)
+            off = lay.diameter_mm / 2.0 * tf.scale_mm_per_world_mm + 0.9
+            ax = mx + nxn * off
+            ay = my - nyn * off
+            c.setFillColor(col)
+            if side:
+                c.drawString((ax + 0.3) * mm, (ay - 0.9) * mm, txt)
+            else:
+                c.drawCentredString(ax * mm, ay * mm, txt)
+
+    # 2б. Переходы между диаметрами (трапеции)
+    for g in red_geos:
+        rn = nodes_by_id.get(g.node_id)
+        rcol = colors.HexColor(
+            _system_color_hex(systems_by_id.get(rn.system_id) if rn is not None else None)
+        )
+        _draw_reducer_pdf(c, g, tf, rcol, single_line, min_d_mm)
+
+    # 3. Узлы (символы ГОСТ и подписи)
+    for node in project.nodes:
+        if node.node_type in BOX_NODE_TYPES:
+            box_col = colors.HexColor(_box_color_hex(node, systems_by_id))
+            _draw_box_pdf(c, node, tf, box_col, font_reg, font_bold)
+            continue
+        col = colors.HexColor(_system_color_hex(systems_by_id.get(node.system_id)))
+        if node.node_type == NodeType.SILENCER:
+            _draw_silencer_pdf(c, node, sil_geo, tf, col, font_bold)
+            continue
+        nx, ny = tf.to_sheet_mm(node.x_mm, node.y_mm)
+        c.setStrokeColor(col)
+        c.setLineWidth(0.35 * mm)
+        if node.node_type == NodeType.FAN:
+            r = 2.6
+            c.setFillColor(colors.white)
+            c.circle(nx * mm, ny * mm, r * mm, stroke=1, fill=1)
+            tri = c.beginPath()
+            tri.moveTo((nx - r * 0.65) * mm, (ny - r * 0.65) * mm)
+            tri.lineTo((nx + r * 0.85) * mm, ny * mm)
+            tri.lineTo((nx - r * 0.65) * mm, (ny + r * 0.65) * mm)
+            tri.close()
+            c.setFillColor(col)
+            c.drawPath(tri, stroke=1, fill=1)
+        elif node.node_type == NodeType.TERMINAL:
+            r = 1.8
+            c.setFillColor(colors.white)
+            c.rect((nx - r) * mm, (ny - r) * mm, 2 * r * mm, 2 * r * mm, stroke=1, fill=1)
+            c.line((nx - r) * mm, (ny - r) * mm, (nx + r) * mm, (ny + r) * mm)
+            c.line((nx - r) * mm, (ny + r) * mm, (nx + r) * mm, (ny - r) * mm)
+        elif node.node_type == NodeType.REDUCER:
+            pass  # переход нарисован трапецией (см. шаг 2б)
+        elif node.node_type == NodeType.ELBOW:
+            pass  # колено видно на самой трубе
+        elif node.node_type in (NodeType.JUNCTION, NodeType.CROSS):
+            fg = fit_geos.get(node.id)
+            if fg is not None:
+                _draw_fitting_pdf(c, fg, tf, col, single_line)
+            elif incident.get(node.id, 0) >= 3:
+                # Фитинг построить не удалось — маленькая точка, как на экране
+                c.setFillColor(col)
+                c.circle(nx * mm, ny * mm, 0.8 * mm, stroke=1, fill=1)
+        elif incident.get(node.id, 0) <= 1:
+            # Точка только на свободном конце трубы; посреди трубы кружков нет.
+            c.setFillColor(col)
+            c.circle(nx * mm, ny * mm, 0.8 * mm, stroke=1, fill=1)
+
+        if node.label or (node.node_type == NodeType.TERMINAL and node.flow_m3h > 0):
+            txt = node.label or "ВРУ"
+            if node.node_type == NodeType.TERMINAL and node.flow_m3h > 0:
+                txt = f"{txt}: {node.flow_m3h:.0f} м³/ч"
+            c.setFillColor(colors.black)
+            c.setFont(font_bold, 5.8)
+            y_off = 3.2 if node.node_type == NodeType.FAN else -3.6
+            c.drawString((nx + 2.8) * mm, (ny + y_off) * mm, txt)
+
+    # 4. Сноски переходов (поверх всего)
+    for g in red_geos:
+        _draw_reducer_callout_pdf(c, g, tf, font_bold)
+    c.restoreState()
+
+
+def export_project_to_pdf(
+    project: ProjectData,
+    output_pdf_path: str | Path,
+    catalog_repo: CatalogRepository | None = None,
+) -> Path:
+    """Generate vector GOST PDF drawing (1 or 2 sheets depending on table size)."""
+    out_path = Path(output_pdf_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+
+    font_reg, font_bold = register_cyrillic_fonts()
+    geom = get_sheet_frame_geometry(project.meta.sheet_format)
+    explication = build_room_explication(project)
+    spec_rows = build_equipment_specification(project, catalog_repo)
+    sil_geo = build_silencer_geometry(project, catalog_repo)
+
+    # Right column above title block (185 mm wide) holds tables on Sheet 1
+    right_col_w = STAMP_WIDTH_MM
+    available_table_h_mm = geom.frame_height_mm - STAMP_HEIGHT_MM - 16.0
+    row_h = 5.2
+    needed_h = (len(explication) + len(spec_rows) + 4) * row_h + 12.0
+    overflow_to_sheet2 = (
+        project.meta.allow_table_overflow_sheet and needed_h > available_table_h_mm
+    )
+    total_sheets = 2 if overflow_to_sheet2 else 1
+
+    c = Canvas(str(out_path), pagesize=(geom.sheet_w_mm * mm, geom.sheet_h_mm * mm))
+    c.setTitle(project.meta.project_name or "Проект вентиляции")
+
+    # --- Sheet 1: Plan + GOST Frame + Stamp (+ Tables if they fit) ---
+    draw_gost_frame_and_stamp_pdf(
+        c,
+        project.meta,
+        geom,
+        font_reg,
+        font_bold,
+        sheet_number=1,
+        total_sheets=total_sheets,
+        sheet_title="План систем вентиляции",
+    )
+
+    reserve_right = right_col_w + 4.0 if not overflow_to_sheet2 else 0.0
+    tf = _build_plan_transform(project, geom, reserve_right_col_mm=reserve_right, sil_geo=sil_geo)
+    _draw_plan_vector_pdf(c, project, tf, font_reg, font_bold, sil_geo)
+
+    if not overflow_to_sheet2:
+        table_x = geom.stamp_left_mm
+        cur_y = geom.frame_top_mm - 6.0
+
+        exp_rows_str = [
+            [r.number, r.name, f"{r.area_m2:.1f}", f"{r.volume_m3:.0f}", f"{r.supply_m3h:.0f}", f"{r.exhaust_m3h:.0f}"]
+            for r in explication
+        ]
+        if exp_rows_str:
+            cur_y = _draw_pdf_table(
+                c,
+                table_x,
+                cur_y,
+                [14.0, 75.0, 20.0, 22.0, 27.0, 27.0],
+                ["№", "Помещение", "S, м²", "V, м³", "П, м³/ч", "В, м³/ч"],
+                exp_rows_str,
+                "Экспликация помещений (СП 60.13330)",
+                font_reg,
+                font_bold,
+                row_h_mm=row_h,
+            )
+            cur_y -= 9.0
+
+        spec_rows_str = [
+            [s.pos, s.name, s.model, s.manufacturer, s.unit, f"{s.qty:g}"]
+            for s in spec_rows
+        ]
+        if spec_rows_str:
+            _draw_pdf_table(
+                c,
+                table_x,
+                cur_y,
+                [12.0, 72.0, 38.0, 32.0, 14.0, 17.0],
+                ["Поз", "Наименование", "Марка", "Завод", "Ед.", "Кол."],
+                spec_rows_str,
+                "Спецификация оборудования и материалов",
+                font_reg,
+                font_bold,
+                row_h_mm=row_h,
+            )
+    else:
+        c.setFont(font_reg, 7.5)
+        c.drawString(
+            (geom.frame_left_mm + 5.0) * mm,
+            (geom.frame_bottom_mm + 4.0) * mm,
+            "Экспликация помещений и спецификация оборудования приведены на Листе 2.",
+        )
+    c.showPage()
+
+    # --- Sheet 2 (overflow tables if needed) ---
+    if overflow_to_sheet2:
+        draw_gost_frame_and_stamp_pdf(
+            c,
+            project.meta,
+            geom,
+            font_reg,
+            font_bold,
+            sheet_number=2,
+            total_sheets=2,
+            sheet_title="Экспликация и спецификация",
+        )
+        cur_y = geom.frame_top_mm - 8.0
+        left_x = geom.frame_left_mm + 6.0
+
+        exp_rows_str = [
+            [r.number, r.name, f"{r.area_m2:.1f}", f"{r.volume_m3:.0f}", f"{r.supply_m3h:.0f}", f"{r.exhaust_m3h:.0f}"]
+            for r in explication
+        ]
+        if exp_rows_str:
+            cur_y = _draw_pdf_table(
+                c,
+                left_x,
+                cur_y,
+                [18.0, 120.0, 28.0, 32.0, 38.0, 38.0],
+                ["№", "Помещение", "S, м²", "V, м³", "Приток, м³/ч", "Вытяжка, м³/ч"],
+                exp_rows_str,
+                "Экспликация помещений (СП 60.13330.2020)",
+                font_reg,
+                font_bold,
+                row_h_mm=6.0,
+            )
+            cur_y -= 12.0
+
+        spec_rows_str = [
+            [s.pos, s.name, s.model, s.manufacturer, s.unit, f"{s.qty:g}"]
+            for s in spec_rows
+        ]
+        if spec_rows_str:
+            _draw_pdf_table(
+                c,
+                left_x,
+                cur_y,
+                [16.0, 130.0, 62.0, 52.0, 20.0, 24.0],
+                ["Поз.", "Наименование и техн. характеристика", "Тип / Марка", "Изготовитель", "Ед. изм.", "Кол-во"],
+                spec_rows_str,
+                "Спецификация оборудования, изделий и материалов (ГОСТ 21.110)",
+                font_reg,
+                font_bold,
+                row_h_mm=6.0,
+            )
+        c.showPage()
+
+    c.save()
+    return out_path
+
+
+def export_project_to_png(
+    project: ProjectData,
+    output_png_path: str | Path,
+    catalog_repo: CatalogRepository | None = None,
+    dpi: int = 200,
+) -> Path:
+    """Render Sheet 1 directly to a high-resolution PNG image using Pillow (zero system deps)."""
+    out_path = Path(output_png_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+
+    geom = get_sheet_frame_geometry(project.meta.sheet_format)
+    px_per_mm = dpi / 25.4
+    img_w = int(round(geom.sheet_w_mm * px_per_mm))
+    img_h = int(round(geom.sheet_h_mm * px_per_mm))
+
+    img = Image.new("RGB", (img_w, img_h), "#FFFFFF")
+    draw = ImageDraw.Draw(img, "RGBA")
+
+    def mm_to_px_xy(x_mm: float, y_mm: float) -> tuple[float, float]:
+        """Convert sheet mm (origin bottom-left, Y-up) to image pixels (origin top-left, Y-down)."""
+        return (x_mm * px_per_mm, (geom.sheet_h_mm - y_mm) * px_per_mm)
+
+    font_reg = get_pil_font(int(2.0 * px_per_mm), bold=False)
+    font_bold = get_pil_font(int(2.1 * px_per_mm), bold=True)
+    font_tbl = get_pil_font(int(1.85 * px_per_mm), bold=False)
+    font_tbl_hdr = get_pil_font(int(1.95 * px_per_mm), bold=True)
+    font_title = get_pil_font(int(3.2 * px_per_mm), bold=True)
+    font_callout = get_pil_font(int(1.8 * px_per_mm), bold=True)
+
+    # 1. GOST Frame
+    fl, ft = mm_to_px_xy(geom.frame_left_mm, geom.frame_top_mm)
+    fr, fb = mm_to_px_xy(geom.frame_right_mm, geom.frame_bottom_mm)
+    draw.rectangle([fl, ft, fr, fb], outline="#000000", width=max(2, int(0.6 * px_per_mm)))
+
+    # 2. Plan & underlay
+    explication = build_room_explication(project)
+    spec_rows = build_equipment_specification(project, catalog_repo)
+    sil_geo = build_silencer_geometry(project, catalog_repo)
+    tf = _build_plan_transform(
+        project,
+        geom,
+        reserve_right_col_mm=STAMP_WIDTH_MM + 4.0,
+        sil_geo=sil_geo,
+    )
+
+    def to_px(wx: float, wy: float) -> tuple[float, float]:
+        return mm_to_px_xy(*tf.to_sheet_mm(wx, wy))
+
+    # Подложка: вырезаем только ту часть, что попадает в поле чертежа
+    bw_x0, bw_y0 = tf.from_sheet_mm(tf.box_left_mm, tf.box_bottom_mm + tf.box_h_mm)
+    bw_x1, bw_y1 = tf.from_sheet_mm(tf.box_left_mm + tf.box_w_mm, tf.box_bottom_mm)
+    for u in project.underlays:
+        if u.image_path and Path(u.image_path).is_file():
+            try:
+                underlay_img = Image.open(u.image_path).convert("RGBA")
+                img_w_world = (u.image_width_px or underlay_img.width) * u.mm_per_px
+                img_h_world = (u.image_height_px or underlay_img.height) * u.mm_per_px
+                if img_w_world <= 0 or img_h_world <= 0:
+                    continue
+                ix0 = max(bw_x0, 0.0)
+                iy0 = max(bw_y0, 0.0)
+                ix1 = min(bw_x1, img_w_world)
+                iy1 = min(bw_y1, img_h_world)
+                if ix1 - ix0 < 1.0 or iy1 - iy0 < 1.0:
+                    continue
+                kx = underlay_img.width / img_w_world
+                ky = underlay_img.height / img_h_world
+                crop = underlay_img.crop(
+                    (
+                        int(ix0 * kx),
+                        int(iy0 * ky),
+                        max(int(ix0 * kx) + 1, int(round(ix1 * kx))),
+                        max(int(iy0 * ky) + 1, int(round(iy1 * ky))),
+                    )
+                )
+                px0, py0 = to_px(ix0, iy0)
+                px1, py1 = to_px(ix1, iy1)
+                tw, th = max(1, int(round(px1 - px0))), max(1, int(round(py1 - py0)))
+                resized = crop.resize((tw, th), Image.Resampling.LANCZOS)
+                img.paste(resized, (int(round(px0)), int(round(py0))), resized)
+            except Exception:
+                pass
+
+    systems_by_id = {s.id: s for s in project.systems if s.id is not None}
+    nodes_by_id = {n.id: n for n in project.nodes if n.id is not None}
+
+    def draw_silencer_png(node: NetworkNode, col_hex: str) -> None:
+        r_int, g_int, b_int = _hex_to_rgb(col_hex)
+        pts = [to_px(px, py) for px, py in sil_geo.corners(node)]
+        draw.polygon(pts, fill=(255, 255, 255, 255))
+        draw.polygon(pts, fill=(r_int, g_int, b_int, 30))
+        w_main = max(2, int(0.35 * px_per_mm))
+        draw.line(pts + [pts[0]], fill=col_hex, width=w_main)
+        w_thin = max(1, int(0.2 * px_per_mm))
+        for (ax, ay), (bx, by) in sil_geo.flange_lines(node):
+            draw.line([to_px(ax, ay), to_px(bx, by)], fill=col_hex, width=w_main)
+        for (ax, ay), (bx, by) in sil_geo.baffle_lines(node):
+            draw.line([to_px(ax, ay), to_px(bx, by)], fill=col_hex, width=w_thin)
+        cx, _cy = to_px(node.x_mm, node.y_mm)
+        top_y = min(p[1] for p in pts)
+        text = sil_geo.label_text(node)
+        bbox = draw.textbbox((0, 0), text, font=font_bold)
+        tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
+        tx, ty = cx - tw / 2.0, top_y - th - 4.0
+        draw.rectangle([tx - 2, ty - 1, tx + tw + 2, ty + th + 3], fill=(255, 255, 255, 220))
+        draw.text((tx, ty), text, fill="#000000", font=font_bold)
+
+    def draw_box_png(node: NetworkNode, col_hex: str) -> None:
+        lay = build_box_layout(node)
+        if lay is None:
+            return
+        r_int, g_int, b_int = _hex_to_rgb(col_hex)
+        scale = tf.scale_mm_per_world_mm
+        x0, y0, x1, y1 = lay.rect
+        pa = to_px(x0, y0)
+        pb = to_px(x1, y1)
+        rect = [min(pa[0], pb[0]), min(pa[1], pb[1]), max(pa[0], pb[0]), max(pa[1], pb[1])]
+        w_main = max(2, int(0.35 * px_per_mm))
+        w_thin = max(1, int(0.2 * px_per_mm))
+        draw.rectangle(rect, fill=(255, 255, 255, 255))
+        draw.rectangle(rect, fill=(r_int, g_int, b_int, 40))
+        draw.rectangle(rect, outline=col_hex, width=w_main)
+        for p, q in lay.lines:
+            draw.line([to_px(*p), to_px(*q)], fill=col_hex, width=w_thin)
+        for (ccx, ccy), rad in lay.circles:
+            ex, ey = to_px(ccx, ccy)
+            rr = rad * scale * px_per_mm
+            draw.ellipse([ex - rr, ey - rr, ex + rr, ey + rr], fill="#FFFFFF", outline=col_hex, width=w_thin)
+        for poly in lay.polygons:
+            draw.polygon([to_px(*p) for p in poly], fill=col_hex)
+        for pl in lay.polylines:
+            draw.line([to_px(*p) for p in pl], fill=col_hex, width=w_main, joint="curve")
+
+        amp_px = _box_amp_sheet_mm(node, scale) * px_per_mm
+        port_base_px = int(1.6 * px_per_mm)
+        port_font = get_pil_font(port_base_px, bold=False)
+        for idx, lab in enumerate(lay.labels):
+            ax, ay = to_px(*lab.anchor)
+            is_title = idx == 0
+            is_heater = lab.align == "center"
+            font = font_bold if is_title else port_font
+            if not is_title:
+                avail_px = lab.room_mm * scale * px_per_mm
+                bb0 = draw.textbbox((0, 0), lab.text, font=font)
+                tw0 = bb0[2] - bb0[0]
+                if tw0 > avail_px:
+                    new_px = int(port_base_px * avail_px / max(tw0, 1))
+                    if new_px < int(1.1 * px_per_mm):
+                        continue
+                    font = get_pil_font(new_px, bold=False)
+            bb = draw.textbbox((0, 0), lab.text, font=font)
+            tw, th = bb[2] - bb[0], bb[3] - bb[1]
+            if is_title:
+                tx, ty = ax, ay - th - 0.8 * px_per_mm
+                draw.rectangle([tx - 2, ty - 1, tx + tw + 2, ty + th + 3], fill=(255, 255, 255, 220))
+            elif is_heater:
+                tx, ty = ax - tw / 2.0, ay + amp_px + 0.5 * px_per_mm
+            elif lab.align == "right":
+                tx, ty = ax - tw, ay - th - 0.4 * px_per_mm
+            else:
+                tx, ty = ax, ay - th - 0.4 * px_per_mm
+            draw.text((tx, ty - bb[1]), lab.text, fill="#000000", font=font)
+
+    def draw_layout_png(lay: DuctLayout, col_hex: str) -> None:
+        r_int, g_int, b_int = _hex_to_rgb(col_hex)
+        fill = (r_int, g_int, b_int, 45)
+        w_px = max(2, int(0.3 * px_per_mm))
+        for poly in lay.bodies:
+            draw.polygon([to_px(px, py) for px, py in poly], fill=fill)
+        for arc in lay.arcs:
+            ring = arc.outer_pts + list(reversed(arc.inner_pts))
+            draw.polygon([to_px(px, py) for px, py in ring], fill=fill)
+        for p, q in lay.walls:
+            draw.line([to_px(*p), to_px(*q)], fill=col_hex, width=w_px)
+        for pl in lay.polylines:
+            draw.line([to_px(px, py) for px, py in pl], fill=col_hex, width=w_px, joint="curve")
+        for arc in lay.arcs:
+            for line_pts in (arc.outer_pts, arc.inner_pts):
+                draw.line([to_px(px, py) for px, py in line_pts], fill=col_hex, width=w_px, joint="curve")
+
+    def draw_reducer_png(g: ReducerGeometry, col_hex: str, single_line: bool, min_d_mm: float) -> None:
+        r_int, g_int, b_int = _hex_to_rgb(col_hex)
+        poly = _reducer_polygon(g, 0.0 if single_line else min_d_mm)
+        pts = [to_px(px, py) for px, py in poly]
+        draw.polygon(pts, fill=(255, 255, 255, 255))
+        draw.polygon(pts, fill=(r_int, g_int, b_int, 45))
+        w_line = max(2, int((0.25 if single_line else 0.3) * px_per_mm))
+        draw.line(pts + [pts[0]], fill=col_hex, width=w_line, joint="curve")
+        if single_line:
+            big_mid, small_mid = _reducer_axis_ends(g)
+            draw.line(
+                [to_px(*big_mid), to_px(*small_mid)],
+                fill=col_hex,
+                width=max(3, int(0.6 * px_per_mm)),
+            )
+
+    def draw_fitting_png(g: FittingGeometry, col_hex: str, single_line: bool) -> None:
+        w_joint = max(2, int(FITTING_JOINT_SHEET_MM * px_per_mm))
+        for p, q in _fitting_joint_lines(g, tf.scale_mm_per_world_mm, single_line):
+            draw.line([to_px(*p), to_px(*q)], fill=col_hex, width=w_joint)
+
+    def draw_reducer_callout_png(g: ReducerGeometry) -> None:
+        text = reducer_callout_text(g)
+        bb = draw.textbbox((0, 0), text, font=font_callout)
+        tw_px = bb[2] - bb[0]
+        th_px = bb[3] - bb[1]
+        p0s, p1s, p2s = _callout_sheet_points(g, tf, tw_px / px_per_mm)
+        p0 = mm_to_px_xy(*p0s)
+        p1 = mm_to_px_xy(*p1s)
+        p2 = mm_to_px_xy(*p2s)
+        w_thin = max(1, int(0.2 * px_per_mm))
+        draw.line([p0, p1, p2], fill="#000000", width=w_thin)
+        rr = max(2.0, 0.35 * px_per_mm)
+        draw.ellipse([p0[0] - rr, p0[1] - rr, p0[0] + rr, p0[1] + rr], fill="#000000")
+        tx = p1[0] + 0.5 * px_per_mm
+        ty = p1[1] - th_px - 0.6 * px_per_mm
+        draw.text((tx, ty - bb[1]), text, fill="#000000", font=font_callout)
+
+    min_d_mm = MIN_DUCT_SHEET_WIDTH_MM / tf.scale_mm_per_world_mm
+    layouts = build_duct_layouts(project, sil_geo, min_d_mm)
+    incident = _incident_counts(layouts)
+    single_line = project.meta.duct_render_mode != DuctRenderMode.DOUBLE_LINE
+    red_geos = build_reducer_geometries(project, single_line)
+    red_by_node = {g.node_id: g for g in red_geos}
+    # Стыки тройников и крестовин (см. комментарий в _draw_plan_vector_pdf)
+    try:
+        fit_geos = build_fitting_geometries(
+            project,
+            single_line,
+            0.0 if single_line else min_d_mm,
+        )
+    except Exception:
+        fit_geos = {}
+
+    for lay in layouts:
+        seg = lay.segment
+        col_hex = _system_color_hex(systems_by_id.get(seg.system_id))
+        if single_line:
+            trimmed = _single_line_points(seg, nodes_by_id, sil_geo, red_by_node)
+            if trimmed is not None:
+                (ax1, ay1), (ax2, ay2) = trimmed
+                draw.line(
+                    [to_px(ax1, ay1), to_px(ax2, ay2)],
+                    fill=col_hex,
+                    width=max(3, int(0.6 * px_per_mm)),
+                )
+        else:
+            draw_layout_png(lay, col_hex)
+
+        nxn, nyn = lay.label_normal
+        side = abs(nxn) > 0.7
+
+        def text_w_mm(t: str) -> float:
+            bb = draw.textbbox((0, 0), t, font=font_bold)
+            return (bb[2] - bb[0]) / px_per_mm
+
+        lbl = _pick_segment_label(
+            seg,
+            lay.label_len_mm * tf.scale_mm_per_world_mm,
+            text_w_mm,
+            side,
+        )
+        if lbl is not None:
+            mx, my = to_px(*lay.label_mid)
+            off = (lay.diameter_mm / 2.0 * tf.scale_mm_per_world_mm + 0.9) * px_per_mm
+            ax = mx + nxn * off
+            ay = my + nyn * off
+            bbox = draw.textbbox((0, 0), lbl, font=font_bold)
+            tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
+            if side:
+                tx, ty = ax + 2.0, ay - th / 2.0
+            else:
+                tx, ty = ax - tw / 2.0, ay - th - 2.0
+            draw.rectangle([tx - 2, ty - 1, tx + tw + 2, ty + th + 3], fill=(255, 255, 255, 210))
+            draw.text((tx, ty - bbox[1]), lbl, fill=col_hex, font=font_bold)
+
+    # Переходы между диаметрами (трапеции)
+    for g in red_geos:
+        rn = nodes_by_id.get(g.node_id)
+        rcol_hex = _system_color_hex(systems_by_id.get(rn.system_id) if rn is not None else None)
+        draw_reducer_png(g, rcol_hex, single_line, min_d_mm)
+
+    for node in project.nodes:
+        if node.node_type in BOX_NODE_TYPES:
+            draw_box_png(node, _box_color_hex(node, systems_by_id))
+            continue
+        col_hex = _system_color_hex(systems_by_id.get(node.system_id))
+        if node.node_type == NodeType.SILENCER:
+            draw_silencer_png(node, col_hex)
+            continue
+        nx, ny = to_px(node.x_mm, node.y_mm)
+        if node.node_type == NodeType.FAN:
+            r = 2.6 * px_per_mm
+            draw.ellipse([nx - r, ny - r, nx + r, ny + r], fill="#FFFFFF", outline=col_hex, width=2)
+            draw.polygon(
+                [(nx - r * 0.65, ny - r * 0.65), (nx + r * 0.85, ny), (nx - r * 0.65, ny + r * 0.65)],
+                fill=col_hex,
+            )
+        elif node.node_type == NodeType.TERMINAL:
+            r = 1.8 * px_per_mm
+            draw.rectangle([nx - r, ny - r, nx + r, ny + r], fill="#FFFFFF", outline=col_hex, width=2)
+            draw.line([(nx - r, ny - r), (nx + r, ny + r)], fill=col_hex, width=2)
+            draw.line([(nx - r, ny + r), (nx + r, ny - r)], fill=col_hex, width=2)
+        elif node.node_type == NodeType.REDUCER:
+            pass  # переход нарисован трапецией
+        elif node.node_type == NodeType.ELBOW:
+            pass  # колено видно на самой трубе
+        elif node.node_type in (NodeType.JUNCTION, NodeType.CROSS):
+            fg = fit_geos.get(node.id)
+            if fg is not None:
+                draw_fitting_png(fg, col_hex, single_line)
+            elif incident.get(node.id, 0) >= 3:
+                # Фитинг построить не удалось — маленькая точка, как на экране
+                r = 0.8 * px_per_mm
+                draw.ellipse([nx - r, ny - r, nx + r, ny + r], fill=col_hex)
+        elif incident.get(node.id, 0) <= 1:
+            # Точка только на свободном конце трубы; посреди трубы кружков нет.
+            r = 0.8 * px_per_mm
+            draw.ellipse([nx - r, ny - r, nx + r, ny + r], fill=col_hex)
+
+        if node.label or (node.node_type == NodeType.TERMINAL and node.flow_m3h > 0):
+            txt = node.label or "ВРУ"
+            if node.node_type == NodeType.TERMINAL and node.flow_m3h > 0:
+                txt = f"{txt}: {node.flow_m3h:.0f} м³/ч"
+            y_shift = -5.5 * px_per_mm if node.node_type == NodeType.FAN else 2.2 * px_per_mm
+            tx = nx + 2.8 * px_per_mm
+            ty = ny + y_shift
+            bbox = draw.textbbox((tx, ty), txt, font=font_bold)
+            draw.rectangle([bbox[0] - 2, bbox[1] - 1, bbox[2] + 2, bbox[3] + 1], fill=(255, 255, 255, 220))
+            draw.text((tx, ty), txt, fill="#000000", font=font_bold)
+
+    # Сноски переходов (поверх всего)
+    for g in red_geos:
+        draw_reducer_callout_png(g)
+
+    # 3. Title block (185 x 55 mm)
+    sl, st = mm_to_px_xy(geom.stamp_left_mm, geom.stamp_bottom_mm + STAMP_HEIGHT_MM)
+    sr, sb = mm_to_px_xy(geom.stamp_left_mm + STAMP_WIDTH_MM, geom.stamp_bottom_mm)
+    draw.rectangle([sl, st, sr, sb], outline="#000000", width=max(2, int(0.5 * px_per_mm)))
+    sx = geom.stamp_left_mm
+    sy = geom.stamp_bottom_mm
+    div_x = mm_to_px_xy(sx + 65.0, sy)[0]
+    draw.line([(div_x, st), (div_x, sb)], fill="#000000", width=2)
+    for y_off in (15.0, 30.0, 45.0):
+        yp = mm_to_px_xy(sx, sy + y_off)[1]
+        draw.line([(div_x, yp), (sr, yp)], fill="#000000", width=2)
+    draw.text(mm_to_px_xy(sx + 70.0, sy + 52.0), project.meta.project_code, fill="#000000", font=font_title)
+    draw.text(mm_to_px_xy(sx + 70.0, sy + 39.0), project.meta.project_name[:40], fill="#000000", font=font_bold)
+    draw.text(mm_to_px_xy(sx + 70.0, sy + 24.0), "План систем вентиляции", fill="#000000", font=font_reg)
+    draw.text(
+        mm_to_px_xy(sx + 70.0, sy + 9.0),
+        f"Стадия: {project.meta.stage}   Лист 1   {project.meta.organization}",
+        fill="#000000",
+        font=font_reg,
+    )
+    draw.text(mm_to_px_xy(sx + 2.0, sy + 22.0), f"Разраб.: {project.meta.designer}", fill="#000000", font=font_reg)
+    draw.text(mm_to_px_xy(sx + 2.0, sy + 16.0), f"Пров.: {project.meta.checker}", fill="#000000", font=font_reg)
+
+    # 4. Right-column GOST tables above stamp
+    def draw_pil_table(
+        x_mm_start: float,
+        y_top_mm: float,
+        col_widths: list[float],
+        headers: list[str],
+        rows_data: list[list[str]],
+        table_title: str,
+        row_h: float = 5.2,
+    ) -> float:
+        total_w = sum(col_widths)
+        draw.text(mm_to_px_xy(x_mm_start, y_top_mm + 4.2), table_title, fill="#000000", font=font_bold)
+        cy = y_top_mm
+        # Header
+        hx0, hy0 = mm_to_px_xy(x_mm_start, cy)
+        hx1, hy1 = mm_to_px_xy(x_mm_start + total_w, cy - row_h)
+        draw.rectangle([hx0, hy0, hx1, hy1], fill="#ECEFF5", outline="#000000", width=2)
+        cx = x_mm_start
+        for i, (hdr, cw) in enumerate(zip(headers, col_widths)):
+            if i > 0:
+                vx, _ = mm_to_px_xy(cx, cy)
+                draw.line([(vx, hy0), (vx, hy1)], fill="#000000", width=1)
+            tx, ty = mm_to_px_xy(cx + 1.0, cy - 1.2)
+            draw.text((tx, ty), hdr, fill="#000000", font=font_tbl_hdr)
+            cx += cw
+        cy -= row_h
+
+        for row in rows_data:
+            rx0, ry0 = mm_to_px_xy(x_mm_start, cy)
+            rx1, ry1 = mm_to_px_xy(x_mm_start + total_w, cy - row_h)
+            draw.rectangle([rx0, ry0, rx1, ry1], outline="#000000", width=1)
+            cx = x_mm_start
+            for i, (val, cw) in enumerate(zip(row, col_widths)):
+                if i > 0:
+                    vx, _ = mm_to_px_xy(cx, cy)
+                    draw.line([(vx, ry0), (vx, ry1)], fill="#000000", width=1)
+                txt = str(val)
+                max_ch = max(3, int(cw / 1.55))
+                if len(txt) > max_ch:
+                    txt = txt[: max_ch - 1] + "…"
+                tx, ty = mm_to_px_xy(cx + 1.0, cy - 1.2)
+                draw.text((tx, ty), txt, fill="#000000", font=font_tbl)
+                cx += cw
+            cy -= row_h
+        return cy
+
+    cur_y = geom.frame_top_mm - 7.0
+    if explication:
+        exp_rows = [
+            [r.number, r.name, f"{r.area_m2:.1f}", f"{r.volume_m3:.0f}", f"{r.supply_m3h:.0f}", f"{r.exhaust_m3h:.0f}"]
+            for r in explication[:14]
+        ]
+        cur_y = draw_pil_table(
+            sx,
+            cur_y,
+            [14.0, 75.0, 20.0, 22.0, 27.0, 27.0],
+            ["№", "Помещение", "S, м²", "V, м³", "П, м³/ч", "В, м³/ч"],
+            exp_rows,
+            "Экспликация помещений (СП 60.13330)",
+        )
+        cur_y -= 9.0
+
+    if spec_rows:
+        sp_rows = [
+            [s.pos, s.name, s.model, s.unit, f"{s.qty:g}"]
+            for s in spec_rows[:20]
+        ]
+        draw_pil_table(
+            sx,
+            cur_y,
+            [12.0, 92.0, 44.0, 16.0, 21.0],
+            ["Поз", "Наименование", "Марка", "Ед.", "Кол."],
+            sp_rows,
+            "Спецификация оборудования и материалов",
+        )
+
+    img.save(out_path, format="PNG", dpi=(dpi, dpi))
+    return out_path

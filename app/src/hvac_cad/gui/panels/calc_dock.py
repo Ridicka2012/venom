@@ -1,0 +1,203 @@
+"""Aerodynamic calculation and tabular fan selection dock panel (SP 60.13330.2020)."""
+from __future__ import annotations
+from PySide6.QtCore import Signal
+from PySide6.QtWidgets import (
+    QComboBox,
+    QDockWidget,
+    QHBoxLayout,
+    QHeaderView,
+    QLabel,
+    QListWidget,
+    QPushButton,
+    QTabWidget,
+    QTableWidget,
+    QTableWidgetItem,
+    QVBoxLayout,
+    QWidget,
+)
+from hvac_cad.calc import calculate_network_aerodynamics, select_fans_for_network
+from hvac_cad.db.catalog_repo import CatalogRepository
+from hvac_cad.db.project_repo import ProjectRepository
+from hvac_cad.domain.calc_models import FanSelectionCandidate, NetworkAeroResult
+class CalcDock(QDockWidget):
+    """Dock panel displaying SP 60.13330 aerodynamic results and fan selection table."""
+    network_recalculated = Signal()
+    def __init__(self, catalog_repo: CatalogRepository, parent=None) -> None:
+        super().__init__("Аэродинамика и подбор вентилятора (СП 60.13330)", parent)
+        self.catalog_repo = catalog_repo
+        self.project_repo: ProjectRepository | None = None
+        self._last_candidates: list[FanSelectionCandidate] = []
+        root = QWidget()
+        layout = QVBoxLayout(root)
+        top_row = QHBoxLayout()
+        top_row.addWidget(QLabel("Система:"))
+        self._sys_combo = QComboBox()
+        top_row.addWidget(self._sys_combo)
+        self._btn_calc = QPushButton("Рассчитать аэродинамику")
+        self._btn_calc.clicked.connect(self.recalculate_current_system)
+        top_row.addWidget(self._btn_calc)
+        top_row.addStretch()
+        layout.addLayout(top_row)
+        self._summary_lbl = QLabel("Расчёт ещё не выполнялся.")
+        self._summary_lbl.setStyleSheet("font-weight: bold;")
+        layout.addWidget(self._summary_lbl)
+        self._tabs = QTabWidget()
+        # Tab 1: Segments table
+        self._seg_table = QTableWidget(0, 10)
+        self._seg_table.setHorizontalHeaderLabels([
+            "Участок", "Ø, мм", "L, м", "Расход, м³/ч", "v, м/с",
+            "λ", "R, Па/м", "ΔPтр, Па", "Σζ", "ΔPполн, Па",
+        ])
+        self._seg_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+        self._tabs.addTab(self._seg_table, "Участки")
+        # Tab 2: Branches & balancing
+        self._branch_table = QTableWidget(0, 4)
+        self._branch_table.setHorizontalHeaderLabels([
+            "Ветвь (конечный узел)", "ΔP ветви, Па", "Главное кольцо", "Невязка, %",
+        ])
+        self._branch_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        self._tabs.addTab(self._branch_table, "Ветви и увязка")
+        # Tab 3: Fan selection
+        fan_tab = QWidget()
+        fan_lay = QVBoxLayout(fan_tab)
+        self._fan_table = QTableWidget(0, 8)
+        self._fan_table.setHorizontalHeaderLabels([
+            "Модель", "Производитель", "Ø, мм", "L треб, м³/ч", "ΔP треб, Па",
+            "Запас L/P, %", "N, Вт", "Шум, дБА",
+        ])
+        self._fan_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+        self._fan_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        fan_lay.addWidget(self._fan_table)
+        self._btn_assign_fan = QPushButton("Назначить выбранный вентилятор на систему")
+        self._btn_assign_fan.clicked.connect(self._assign_selected_fan)
+        fan_lay.addWidget(self._btn_assign_fan)
+        self._tabs.addTab(fan_tab, "Подбор вентилятора")
+        # Tab 4: Warnings
+        self._warn_list = QListWidget()
+        self._tabs.addTab(self._warn_list, "Замечания СП")
+        layout.addWidget(self._tabs)
+        self.setWidget(root)
+    def set_project_repo(self, repo: ProjectRepository) -> None:
+        self.project_repo = repo
+        self.refresh_systems_list()
+    def refresh_systems_list(self) -> None:
+        self._sys_combo.clear()
+        if self.project_repo is None:
+            return
+        for s in self.project_repo.list_systems():
+            self._sys_combo.addItem(f"{s.code} — {s.name}", s.id)
+    def recalculate_current_system(self) -> NetworkAeroResult | None:
+        if self.project_repo is None:
+            return None
+        sys_id = self._sys_combo.currentData()
+        if sys_id is None:
+            return None
+        systems = {s.id: s for s in self.project_repo.list_systems() if s.id is not None}
+        sys_obj = systems.get(sys_id)
+        if sys_obj is None:
+            return None
+        nodes = self.project_repo.list_nodes(sys_id)
+        segments = self.project_repo.list_segments(sys_id)
+        terms = {t.id: t for t in self.catalog_repo.list_terminals() if t.id is not None}
+        fittings = {f.id: f for f in self.catalog_repo.list_fittings() if f.id is not None}
+        silencers = {s.id: s for s in self.catalog_repo.list_silencers() if s.id is not None}
+        aero = calculate_network_aerodynamics(
+            system=sys_obj,
+            nodes=nodes,
+            segments=segments,
+            terminals_by_id=terms,
+            fittings_by_id=fittings,
+            auto_distribute_flows=True,
+            silencers_by_id=silencers,
+        )
+        # Persist updated segment flows
+        for seg in segments:
+            self.project_repo.save_segment(seg)
+        self._render_aero_result(aero)
+        # Fan selection
+        pref_diam = segments[0].diameter_mm if segments else None
+        candidates = select_fans_for_network(
+            fans=self.catalog_repo.list_fans(),
+            network_flow_m3h=aero.total_flow_m3h,
+            network_pressure_pa=aero.main_ring_loss_pa,
+            flow_reserve_pct=sys_obj.fan_reserve_flow_pct,
+            pressure_reserve_pct=sys_obj.fan_reserve_pressure_pct,
+            preferred_diameter_mm=pref_diam,
+        )
+        self._last_candidates = candidates
+        self._render_fan_candidates(candidates)
+        self.network_recalculated.emit()
+        return aero
+    def _render_aero_result(self, aero: NetworkAeroResult) -> None:
+        self._summary_lbl.setText(
+            f"Система {aero.system_code}: L = {aero.total_flow_m3h:.0f} м³/ч | "
+            f"ΔP гл. кольца = {aero.main_ring_loss_pa:.1f} Па | "
+            f"v max = {aero.max_velocity_ms:.2f} м/с"
+        )
+        self._seg_table.setRowCount(len(aero.segments))
+        for r, s in enumerate(aero.segments):
+            vals = [
+                f"#{s.segment_id} ({s.start_node_id}→{s.end_node_id})",
+                str(s.diameter_mm),
+                f"{s.length_m:.2f}",
+                f"{s.flow_m3h:.0f}",
+                f"{s.velocity_ms:.2f}",
+                f"{s.friction_factor_lambda:.4f}",
+                f"{s.linear_loss_pa_per_m:.2f}",
+                f"{s.linear_loss_pa:.1f}",
+                f"{s.local_zeta_sum:.2f}",
+                f"{s.total_loss_pa:.1f}",
+            ]
+            for c, val in enumerate(vals):
+                self._seg_table.setItem(r, c, QTableWidgetItem(val))
+        self._branch_table.setRowCount(len(aero.branches))
+        for r, b in enumerate(aero.branches):
+            vals = [
+                b.terminal_label,
+                f"{b.total_loss_pa:.1f}",
+                "Да (главное)" if b.is_main_ring else "Нет",
+                f"{b.imbalance_pct:.1f}%",
+            ]
+            for c, val in enumerate(vals):
+                self._branch_table.setItem(r, c, QTableWidgetItem(val))
+        self._warn_list.clear()
+        if aero.warnings:
+            self._warn_list.addItems(aero.warnings)
+        else:
+            self._warn_list.addItem("Замечаний по СП 60.13330.2020 не выявлено.")
+    def _render_fan_candidates(self, candidates: list[FanSelectionCandidate]) -> None:
+        self._fan_table.setRowCount(len(candidates))
+        for r, cand in enumerate(candidates):
+            f = cand.fan
+            vals = [
+                f.model_name,
+                f.manufacturer_name,
+                str(f.connection_diameter_mm),
+                f"{cand.required_flow_m3h:.0f}",
+                f"{cand.required_pressure_pa:.0f}",
+                f"{cand.flow_reserve_pct:.0f}% / {cand.pressure_reserve_pct:.0f}%",
+                f"{f.power_w:.0f}",
+                f"{f.noise_dba:.0f}",
+            ]
+            for c, val in enumerate(vals):
+                self._fan_table.setItem(r, c, QTableWidgetItem(val))
+    def _assign_selected_fan(self) -> None:
+        if self.project_repo is None:
+            return
+        row = self._fan_table.currentRow()
+        if not (0 <= row < len(self._last_candidates)):
+            return
+        cand = self._last_candidates[row]
+        sys_id = self._sys_combo.currentData()
+        systems = {s.id: s for s in self.project_repo.list_systems() if s.id is not None}
+        sys_obj = systems.get(sys_id)
+        if sys_obj is None:
+            return
+        sys_obj.fan_catalog_id = cand.fan.id
+        self.project_repo.save_system(sys_obj)
+        for n in self.project_repo.list_nodes(sys_id):
+            if n.node_type.value == "fan":
+                n.fan_catalog_id = cand.fan.id
+                n.label = f"{sys_obj.code} ({cand.fan.model_name})"
+                self.project_repo.save_node(n)
+        self.network_recalculated.emit()

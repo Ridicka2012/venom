@@ -1,0 +1,416 @@
+"""Equipment specification & room explication builders (GOST 21.110-2013 / SP 60.13330)."""
+from __future__ import annotations
+
+import math
+from collections import defaultdict
+from dataclasses import dataclass
+
+from hvac_cad.calc import calculate_room_air_exchange
+from hvac_cad.calc.aerodynamics import effective_segment_length_mm
+from hvac_cad.config import (
+    CATALOG_MANUFACTURER,
+    STANDARD_DUCT_PIECE_LENGTH_MM,
+    STANDARD_ELBOW_ANGLES_DEG,
+)
+from hvac_cad.db.catalog_repo import CatalogRepository
+from hvac_cad.domain.arktos_data import (
+    CROSS_DIMENSIONS_MM,
+    reducer_length_mm,
+    steel_thickness_mm,
+    tee_dimensions_mm,
+)
+from hvac_cad.domain.duct_kinds import is_flexible_segment
+from hvac_cad.domain.enums import NodeType, UNIT_NODE_TYPES, HeaterType
+from hvac_cad.domain.project_models import ProjectData
+
+_NONSTANDARD = " (нестандартный)"
+
+
+@dataclass(slots=True)
+class SpecRow:
+    pos: str
+    name: str
+    model: str
+    manufacturer: str
+    unit: str
+    qty: float
+
+
+@dataclass(slots=True)
+class RoomExplicationRow:
+    number: str
+    name: str
+    area_m2: float
+    height_m: float
+    volume_m3: float
+    supply_m3h: float
+    exhaust_m3h: float
+
+
+def build_room_explication(project: ProjectData) -> list[RoomExplicationRow]:
+    """Compute/collect room explication rows for drawing tables and Excel."""
+    rows: list[RoomExplicationRow] = []
+    for room in project.rooms:
+        res = calculate_room_air_exchange(room, update_room=True)
+        rows.append(
+            RoomExplicationRow(
+                number=room.number,
+                name=room.name,
+                area_m2=round(room.area_m2, 1),
+                height_m=round(room.height_m, 2),
+                volume_m3=round(res.volume_m3, 1),
+                supply_m3h=round(res.required_supply_m3h, 0),
+                exhaust_m3h=round(res.required_exhaust_m3h, 0),
+            )
+        )
+    return rows
+
+
+def _thickness_text(diameter_mm: float) -> str:
+    return f"{steel_thickness_mm(int(diameter_mm)):.2f}".replace(".", ",")
+
+
+def _unit_vector(x0: float, y0: float, x1: float, y1: float) -> tuple[float, float] | None:
+    dx = x1 - x0
+    dy = y1 - y0
+    ln = math.hypot(dx, dy)
+    if ln < 1e-9:
+        return None
+    return dx / ln, dy / ln
+
+
+def _nearest_elbow_angle(turn_deg: float) -> int:
+    best = int(STANDARD_ELBOW_ANGLES_DEG[0])
+    best_diff = 1e9
+    for a in STANDARD_ELBOW_ANGLES_DEG:
+        diff = abs(float(a) - turn_deg)
+        if diff < best_diff:
+            best_diff = diff
+            best = int(a)
+    return best
+
+
+def build_equipment_specification(
+    project: ProjectData,
+    catalog_repo: CatalogRepository | None = None,
+) -> list[SpecRow]:
+    """Aggregate equipment, silencers, ducts (m) and fittings (pcs) into GOST specification rows."""
+    fans_by_id = (
+        {f.id: f for f in catalog_repo.list_fans() if f.id is not None}
+        if catalog_repo
+        else {}
+    )
+    terms_by_id = (
+        {t.id: t for t in catalog_repo.list_terminals() if t.id is not None}
+        if catalog_repo
+        else {}
+    )
+    silencers_by_id = (
+        {s.id: s for s in catalog_repo.list_silencers() if s.id is not None}
+        if catalog_repo
+        else {}
+    )
+    nodes_by_id = {n.id: n for n in project.nodes if n.id is not None}
+
+    spec_rows: list[SpecRow] = []
+    pos_idx = 1
+
+    # 1. Fans (from systems or FAN nodes)
+    fan_counts: dict[tuple[str, str, str], int] = defaultdict(int)
+    for sys_obj in project.systems:
+        if sys_obj.fan_catalog_id and sys_obj.fan_catalog_id in fans_by_id:
+            f = fans_by_id[sys_obj.fan_catalog_id]
+            key = (f"Вентилятор канальный Ø{f.connection_diameter_mm}", f.model_name, f.manufacturer_name or "По каталогу")
+            fan_counts[key] += 1
+    if not fan_counts:
+        for node in project.nodes:
+            if node.node_type == NodeType.FAN:
+                if node.fan_catalog_id and node.fan_catalog_id in fans_by_id:
+                    f = fans_by_id[node.fan_catalog_id]
+                    key = (f"Вентилятор Ø{f.connection_diameter_mm}", f.model_name, f.manufacturer_name or "По каталогу")
+                else:
+                    key = ("Вентилятор вентиляционной системы", node.label or "По расчёту", "-")
+                fan_counts[key] += 1
+    for (name, model, mfg), count in sorted(fan_counts.items()):
+        spec_rows.append(SpecRow(str(pos_idx), name, model, mfg, "шт.", float(count)))
+        pos_idx += 1
+
+    # 2. Air terminals (diffusers, grilles, valves)
+    term_counts: dict[tuple[str, str, str], int] = defaultdict(int)
+    for node in project.nodes:
+        if node.node_type == NodeType.TERMINAL:
+            if node.terminal_catalog_id and node.terminal_catalog_id in terms_by_id:
+                t = terms_by_id[node.terminal_catalog_id]
+                key = (
+                    f"Воздухораспределитель Ø{t.connection_diameter_mm}",
+                    t.model_name,
+                    t.manufacturer_name or CATALOG_MANUFACTURER,
+                )
+            else:
+                key = ("Воздухораспределитель / решётка", node.label or "Типовой", "-")
+            term_counts[key] += 1
+    for (name, model, mfg), count in sorted(term_counts.items()):
+        spec_rows.append(SpecRow(str(pos_idx), name, model, mfg, "шт.", float(count)))
+        pos_idx += 1
+
+    # 3. Silencers
+    sil_counts: dict[tuple[str, str, str], int] = defaultdict(int)
+    for node in project.nodes:
+        if node.node_type != NodeType.SILENCER:
+            continue
+        sil = silencers_by_id.get(node.silencer_catalog_id) if node.silencer_catalog_id is not None else None
+        if sil is not None:
+            key = (
+                f"Шумоглушитель трубчатый Ø{sil.connection_diameter_mm}, L={sil.length_mm} мм",
+                sil.model_name,
+                sil.manufacturer_name or "По каталогу",
+            )
+        else:
+            key = ("Шумоглушитель круглый", node.label or "По сети", "-")
+        sil_counts[key] += 1
+    for (name, model, mfg), count in sorted(sil_counts.items()):
+        spec_rows.append(SpecRow(str(pos_idx), name, model, mfg, "шт.", float(count)))
+        pos_idx += 1
+
+    # ------------------------------------------------------------------
+    # Топология: какие трубы подходят к каждому узлу
+    # ------------------------------------------------------------------
+    incident: dict[int, list] = defaultdict(list)  # node_id -> [(seg, other_node)]
+    for seg in project.segments:
+        a = nodes_by_id.get(seg.start_node_id)
+        b = nodes_by_id.get(seg.end_node_id)
+        if a is None or b is None:
+            continue
+        incident[a.id].append((seg, b))
+        incident[b.id].append((seg, a))
+
+    def is_fitting_node(node) -> bool:
+        cnt = len(incident.get(node.id, []))
+        if node.node_type in (NodeType.ELBOW, NodeType.REDUCER, NodeType.CROSS):
+            return True
+        if node.node_type == NodeType.JUNCTION and cnt >= 3:
+            return True
+        return False
+
+    # Длины переходов (для обрезки труб)
+    reducer_len: dict[int, float] = {}
+    for node in project.nodes:
+        if node.node_type != NodeType.REDUCER or node.id is None:
+            continue
+        diams = sorted({int(s.diameter_mm) for s, _o in incident.get(node.id, [])})
+        if len(diams) >= 2:
+            reducer_len[node.id] = float(reducer_length_mm(diams[-1], diams[0])[0])
+
+    # 4. Round ducts (КВ), nipples (КН) and couplings (КМ)
+    piece_mm = float(STANDARD_DUCT_PIECE_LENGTH_MM)
+    duct_len_mm: dict[tuple[bool, int], float] = defaultdict(float)
+    nipple_counts: dict[int, int] = defaultdict(int)
+    coupling_counts: dict[int, int] = defaultdict(int)
+    for seg in project.segments:
+        a = nodes_by_id.get(seg.start_node_id)
+        b = nodes_by_id.get(seg.end_node_id)
+        flexible = is_flexible_segment(seg)
+        diam = int(seg.diameter_mm)
+        base = float(effective_segment_length_mm(seg, nodes_by_id, silencers_by_id))
+        length = base
+        if not flexible and base > 0:
+            for node in (a, b):
+                if node is not None and node.id in reducer_len:
+                    length -= min(reducer_len[node.id] / 2.0, base * 0.9)
+        length = max(0.0, length)
+        duct_len_mm[(flexible, diam)] += length
+        if flexible or a is None or b is None:
+            continue
+        if length > 0:
+            pieces = int(math.ceil(length / piece_mm - 1e-9))
+            if pieces > 1:
+                nipple_counts[diam] += pieces - 1
+        if is_fitting_node(a) and is_fitting_node(b):
+            coupling_counts[diam] += 1
+    # Простое разделение трубы узлом с двумя трубами одного диаметра — стык, нужен ниппель
+    for node in project.nodes:
+        if node.node_type != NodeType.JUNCTION or node.id is None:
+            continue
+        inc = incident.get(node.id, [])
+        if len(inc) != 2:
+            continue
+        (s1, _o1), (s2, _o2) = inc
+        if is_flexible_segment(s1) or is_flexible_segment(s2):
+            continue
+        if int(s1.diameter_mm) == int(s2.diameter_mm):
+            nipple_counts[int(s1.diameter_mm)] += 1
+
+    for flexible, diam in sorted(duct_len_mm):
+        meters = math.ceil((duct_len_mm[(flexible, diam)] / 1000.0) * 2.0) / 2.0
+        if meters <= 0:
+            continue
+        if flexible:
+            name = f"Воздуховод гибкий Ø{diam} мм"
+            model = "Гибкий"
+            mfg = "-"
+        else:
+            name = f"Воздуховод круглый КВ-{diam}, сталь {_thickness_text(diam)} мм"
+            model = f"КВ-{diam}"
+            mfg = CATALOG_MANUFACTURER
+        spec_rows.append(
+            SpecRow(
+                pos=str(pos_idx),
+                name=name,
+                model=model,
+                manufacturer=mfg,
+                unit="м",
+                qty=meters,
+            )
+        )
+        pos_idx += 1
+
+    # 5. Fittings: elbows (КО), reducers (КП), tees (КТ), crosses (КК)
+    # ключ: (порядок, d1, d2, название, марка, изготовитель)
+    fit_counts: dict[tuple[int, int, int, str, str, str], int] = defaultdict(int)
+    for node in project.nodes:
+        if node.id is None:
+            continue
+        inc = incident.get(node.id, [])
+
+        if node.node_type == NodeType.ELBOW:
+            diam = max((int(s.diameter_mm) for s, _o in inc), default=160)
+            angle = 90
+            if len(inc) >= 2:
+                v1 = _unit_vector(node.x_mm, node.y_mm, inc[0][1].x_mm, inc[0][1].y_mm)
+                v2 = _unit_vector(node.x_mm, node.y_mm, inc[1][1].x_mm, inc[1][1].y_mm)
+                if v1 is not None and v2 is not None:
+                    dot = max(-1.0, min(1.0, v1[0] * v2[0] + v1[1] * v2[1]))
+                    between = math.degrees(math.acos(dot))
+                    angle = _nearest_elbow_angle(180.0 - between)
+            key = (
+                1, angle, diam,
+                f"Отвод {angle}° Ø{diam}",
+                f"КО-У-{angle}-{diam}",
+                CATALOG_MANUFACTURER,
+            )
+            fit_counts[key] += 1
+
+        elif node.node_type == NodeType.REDUCER:
+            diams = sorted({int(s.diameter_mm) for s, _o in inc})
+            if len(diams) >= 2:
+                big, small = diams[-1], diams[0]
+                found = bool(reducer_length_mm(big, small)[1])
+                rtype = getattr(node.reducer_type, "value", node.reducer_type)
+                is_side = str(rtype) == "side"
+                code = f"КП-У-{2 if is_side else 1}-{big}-{small}"
+                kind = "односторонний" if is_side else "центральный"
+                name = f"Переход {kind} Ø{big}→Ø{small}" + ("" if found else _NONSTANDARD)
+                key = (2, big, small, name, code, CATALOG_MANUFACTURER)
+            else:
+                key = (2, 0, 0, "Переход (диаметры не заданы)", "По сети", CATALOG_MANUFACTURER)
+            fit_counts[key] += 1
+
+        elif node.node_type in (NodeType.JUNCTION, NodeType.CROSS) and len(inc) >= 3:
+            # главная пара — самая «прямая» (скалярное произведение ближе к −1)
+            vecs = []
+            for s, o in inc:
+                vecs.append((_unit_vector(node.x_mm, node.y_mm, o.x_mm, o.y_mm), int(s.diameter_mm)))
+            best_pair = (0, 1)
+            best_dot = 2.0
+            for i in range(len(vecs)):
+                for j in range(i + 1, len(vecs)):
+                    vi, vj = vecs[i][0], vecs[j][0]
+                    if vi is None or vj is None:
+                        continue
+                    d = vi[0] * vj[0] + vi[1] * vj[1]
+                    if d < best_dot:
+                        best_dot = d
+                        best_pair = (i, j)
+            main_d = max(vecs[best_pair[0]][1], vecs[best_pair[1]][1])
+            others = [vecs[k][1] for k in range(len(vecs)) if k not in best_pair]
+            branch_d = max(others) if others else main_d
+            is_cross = node.node_type == NodeType.CROSS or len(inc) >= 4
+            if is_cross:
+                found = (main_d, branch_d) in CROSS_DIMENSIONS_MM
+                name = f"Крестовина Ø{main_d}/Ø{branch_d}" + ("" if found else _NONSTANDARD)
+                key = (4, main_d, branch_d, name, f"КК-У-{main_d}-{branch_d}", CATALOG_MANUFACTURER)
+            else:
+                found = bool(tee_dimensions_mm(main_d, branch_d)[2])
+                name = f"Тройник Ø{main_d}/Ø{branch_d}" + ("" if found else _NONSTANDARD)
+                key = (3, main_d, branch_d, name, f"КТ-У-{main_d}-{branch_d}", CATALOG_MANUFACTURER)
+            fit_counts[key] += 1
+
+    for key in sorted(fit_counts):
+        _order, _d1, _d2, name, model, mfg = key
+        spec_rows.append(SpecRow(str(pos_idx), name, model, mfg, "шт.", float(fit_counts[key])))
+        pos_idx += 1
+
+    # 5а. Соединители: ниппели и муфты
+    for diam in sorted(nipple_counts):
+        spec_rows.append(
+            SpecRow(
+                str(pos_idx),
+                f"Ниппель Ø{diam}",
+                f"КН-У-{diam}",
+                CATALOG_MANUFACTURER,
+                "шт.",
+                float(nipple_counts[diam]),
+            )
+        )
+        pos_idx += 1
+    for diam in sorted(coupling_counts):
+        spec_rows.append(
+            SpecRow(
+                str(pos_idx),
+                f"Муфта Ø{diam}",
+                f"КМ-{diam}",
+                CATALOG_MANUFACTURER,
+                "шт.",
+                float(coupling_counts[diam]),
+            )
+        )
+        pos_idx += 1
+
+    # 6. Ventilation units and collectors
+    box_counts: dict[tuple[str, str, str], int] = defaultdict(int)
+    for node in project.nodes:
+        if node.node_type not in UNIT_NODE_TYPES and node.node_type != NodeType.COLLECTOR:
+            continue
+        w = int(node.width_mm or 0)
+        h = int(node.height_mm or 0)
+        if node.node_type == NodeType.COLLECTOR:
+            key = (
+                f"Коллектор вентиляционный {w}×{h} мм",
+                "По расчёту",
+                "-",
+            )
+        elif node.node_type == NodeType.ERV:
+            eta = float(node.recovery_eff_pct or 0.0)
+            dp = float(node.unit_loss_pa or 0.0)
+            key = (
+                f"ПВУ с рекуперацией {w}×{h} мм",
+                f"η={eta:g} %, ΔP={dp:g} Па",
+                "По расчёту",
+            )
+        else:  # NodeType.SUPPLY_UNIT
+            dp = float(node.unit_loss_pa or 0.0)
+            key = (
+                f"Приточная установка {w}×{h} мм",
+                f"ΔP={dp:g} Па",
+                "По расчёту",
+            )
+        box_counts[key] += 1
+    for (name, model, mfg), count in sorted(box_counts.items()):
+        spec_rows.append(SpecRow(str(pos_idx), name, model, mfg, "шт.", float(count)))
+        pos_idx += 1
+
+    # 7. Heaters (only for units with the heater flag turned on)
+    heater_counts: dict[tuple[str, str], int] = defaultdict(int)
+    for node in project.nodes:
+        if node.node_type not in UNIT_NODE_TYPES or not node.heater_enabled:
+            continue
+        ptype = "водяной" if node.heater_type == HeaterType.WATER else "электрический"
+        kw = float(node.heater_power_kw or 0.0)
+        dp = float(node.heater_loss_pa or 0.0)
+        key = (f"Нагреватель {ptype}, {kw:g} кВт", f"ΔP={dp:g} Па")
+        heater_counts[key] += 1
+    for (name, model), count in sorted(heater_counts.items()):
+        spec_rows.append(SpecRow(str(pos_idx), name, model, "-", "шт.", float(count)))
+        pos_idx += 1
+
+    return spec_rows

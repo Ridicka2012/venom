@@ -1,0 +1,228 @@
+"""Initial catalog seeding with Arktos round ducts, fittings, terminals, fans and silencers."""
+from __future__ import annotations
+import sqlite3
+from hvac_cad.config import DEFAULT_STEEL_ROUGHNESS_MM, STANDARD_ROUND_DIAMETERS_MM
+from hvac_cad.db.connection import transaction
+from hvac_cad.domain.arktos_data import (
+    REDUCER_LENGTH_MM,
+    TEE_DIMENSIONS_MM,
+    steel_thickness_mm,
+)
+# Диаметры и длины типовых трубчатых шумоглушителей
+SILENCER_DIAMETERS_MM: tuple[int, ...] = (125, 160, 200, 250, 315, 400)
+# (длина, мм; КМС; затухание, дБ) — ориентировочные значения, правятся в редакторе базы
+SILENCER_LENGTH_SPECS: tuple[tuple[int, float, float], ...] = (
+    (600, 0.35, 6.0),
+    (900, 0.45, 9.0),
+    (1200, 0.55, 12.0),
+)
+OLD_MAKER_NAME = "Урал-Вент (ГОСТ)"
+ARKTOS_MAKER_NAME = "Арктос"
+ARKTOS_CHECK_DIAMETER_MM = 1250  # если такого воздуховода нет, каталог ещё старый
+def seed_catalog_if_empty(conn: sqlite3.Connection) -> bool:
+    """Populate catalog.db with baseline HVAC data where tables are empty.
+    Returns True if anything was seeded, False if all data already existed.
+    """
+    seeded = False
+    existing = conn.execute("SELECT COUNT(*) FROM manufacturers").fetchone()[0]
+    if existing == 0:
+        _seed_base_catalog(conn)
+        seeded = True
+    if _seed_silencers_if_empty(conn):
+        seeded = True
+    if _upgrade_to_arktos_if_needed(conn):
+        seeded = True
+    return seeded
+def _upgrade_to_arktos_if_needed(conn: sqlite3.Connection) -> bool:
+    """Заменить старые воздуховоды и фасонные части (Урал-Вент) на каталог Арктос."""
+    try:
+        has_new = conn.execute(
+            "SELECT COUNT(*) FROM duct_catalog WHERE diameter_mm = ?",
+            (ARKTOS_CHECK_DIAMETER_MM,),
+        ).fetchone()[0]
+        if has_new:
+            return False
+        with transaction(conn):
+            conn.execute(
+                "INSERT OR IGNORE INTO manufacturers (name, country, website) VALUES (?, ?, ?)",
+                (ARKTOS_MAKER_NAME, "Россия", "https://arktika.ru"),
+            )
+            arktos_id = conn.execute(
+                "SELECT id FROM manufacturers WHERE name = ?", (ARKTOS_MAKER_NAME,)
+            ).fetchone()[0]
+            old_row = conn.execute(
+                "SELECT id FROM manufacturers WHERE name = ?", (OLD_MAKER_NAME,)
+            ).fetchone()
+            if old_row is not None:
+                old_id = old_row[0]
+                conn.execute("DELETE FROM duct_catalog WHERE manufacturer_id = ?", (old_id,))
+                conn.execute("DELETE FROM fitting_catalog WHERE manufacturer_id = ?", (old_id,))
+            _insert_arktos_round_catalog(conn, arktos_id)
+        return True
+    except sqlite3.IntegrityError:
+        return False
+def _insert_arktos_round_catalog(conn: sqlite3.Connection, maker_id: int) -> None:
+    """Воздуховоды и фасонные части по каталогу Арктос (вызывать внутри транзакции)."""
+    existing_diameters = {
+        int(row[0]) for row in conn.execute("SELECT diameter_mm FROM duct_catalog").fetchall()
+    }
+    duct_rows = []
+    for diam in STANDARD_ROUND_DIAMETERS_MM:
+        if diam in existing_diameters:
+            continue
+        duct_rows.append((
+            diam,
+            steel_thickness_mm(diam),
+            DEFAULT_STEEL_ROUGHNESS_MM,
+            "Оцинкованная сталь",
+            "Каталог Арктос (КВ)",
+            maker_id,
+        ))
+    conn.executemany(
+        """
+        INSERT INTO duct_catalog
+            (diameter_mm, wall_thickness_mm, roughness_mm, material, standard, manufacturer_id)
+        VALUES (?, ?, ?, ?, ?, ?)
+        """,
+        duct_rows,
+    )
+    fitting_rows = []
+    # Отводы 90° и 45°
+    for diam in STANDARD_ROUND_DIAMETERS_MM:
+        fitting_rows.append((
+            "elbow_90", f"Отвод 90° Ø{diam}", diam, None, 90.0, 1.0, 0.24, maker_id,
+        ))
+        fitting_rows.append((
+            "elbow_45", f"Отвод 45° Ø{diam}", diam, None, 45.0, 1.0, 0.15, maker_id,
+        ))
+    # Тройники: все пары диаметров из каталога
+    for (d_main, d_branch) in sorted(TEE_DIMENSIONS_MM):
+        if d_main == d_branch:
+            fitting_rows.append((
+                "tee", f"Тройник прямой Ø{d_main}/{d_branch}",
+                d_main, d_branch, 90.0, 1.0, 0.65, maker_id,
+            ))
+        else:
+            fitting_rows.append((
+                "tee", f"Тройник переходный Ø{d_main}/{d_branch}",
+                d_main, d_branch, 90.0, 1.0, 0.55, maker_id,
+            ))
+    # Переходы: все пары диаметров из каталога
+    for (d_big, d_small) in sorted(REDUCER_LENGTH_MM):
+        fitting_rows.append((
+            "reducer", f"Переход концентрический Ø{d_big}→Ø{d_small}",
+            d_big, d_small, 0.0, 1.0, 0.12, maker_id,
+        ))
+    conn.executemany(
+        """
+        INSERT INTO fitting_catalog
+            (kind, name, diameter_mm, diameter2_mm, angle_deg, radius_ratio, default_zeta, manufacturer_id)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        fitting_rows,
+    )
+def _seed_silencers_if_empty(conn: sqlite3.Connection) -> bool:
+    """Add baseline round silencers (works for already existing catalog.db too)."""
+    count = conn.execute("SELECT COUNT(*) FROM silencer_catalog").fetchone()[0]
+    if count > 0:
+        return False
+    maker_name = OLD_MAKER_NAME
+    with transaction(conn):
+        conn.execute(
+            "INSERT OR IGNORE INTO manufacturers (name, country, website) VALUES (?, ?, ?)",
+            (maker_name, "Россия", "https://example.local/gost"),
+        )
+        maker_id = conn.execute(
+            "SELECT id FROM manufacturers WHERE name = ?", (maker_name,)
+        ).fetchone()[0]
+        rows = []
+        for diam in SILENCER_DIAMETERS_MM:
+            for length_mm, zeta, att_db in SILENCER_LENGTH_SPECS:
+                rows.append((
+                    f"Шумоглушитель трубчатый ШТК-{diam}/{length_mm}",
+                    diam,
+                    length_mm,
+                    zeta,
+                    att_db,
+                    maker_id,
+                ))
+        conn.executemany(
+            """
+            INSERT INTO silencer_catalog
+                (model_name, connection_diameter_mm, length_mm, default_zeta,
+                 attenuation_db, manufacturer_id)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            rows,
+        )
+    return True
+def _seed_base_catalog(conn: sqlite3.Connection) -> None:
+    with transaction(conn):
+        # 1. Manufacturers
+        manufacturers = [
+            ("Урал-Вент (ГОСТ)", "Россия", "https://example.local/gost"),
+            ("Арктос", "Россия", "https://arktika.ru"),
+            ("Лиссант", "Россия", "https://lissant.ru"),
+            ("Systemair", "Швеция", "https://systemair.com"),
+            ("Вентс (Vents)", "Украина / ЕС", "https://vents.ua"),
+            ("NED", "Россия", "https://ned.ru"),
+        ]
+        conn.executemany(
+            "INSERT INTO manufacturers (name, country, website) VALUES (?, ?, ?)",
+            manufacturers,
+        )
+        m_map = {
+            row["name"]: row["id"]
+            for row in conn.execute("SELECT id, name FROM manufacturers").fetchall()
+        }
+        # 2-3. Воздуховоды, отводы, тройники и переходы по каталогу Арктос
+        _insert_arktos_round_catalog(conn, m_map["Арктос"])
+        # 4. Terminals (diffusers, grilles, valves)
+        terminal_rows = [
+            ("diffuser", "Анемостат АПН-100", "Потолочный", 100, 30, 120, 0.0055, 2.8, 24.0, m_map["Арктос"]),
+            ("diffuser", "Анемостат АПН-125", "Потолочный", 125, 50, 180, 0.0085, 2.6, 25.0, m_map["Арктос"]),
+            ("diffuser", "Анемостат АПН-160", "Потолочный", 160, 80, 320, 0.0140, 2.4, 27.0, m_map["Арктос"]),
+            ("diffuser", "Анемостат АПН-200", "Потолочный", 200, 140, 500, 0.0220, 2.3, 29.0, m_map["Арктос"]),
+            ("diffuser", "Диффузор круглоканальный ДПУ-К 250", "Потолочный", 250, 220, 800, 0.0350, 2.2, 31.0, m_map["Арктос"]),
+            ("grille", "Решетка АМН-К 160 (круглая врезка)", "Стеновой / воздуховод", 160, 90, 360, 0.0155, 2.1, 26.0, m_map["Арктос"]),
+            ("grille", "Решетка АМН-К 200 (круглая врезка)", "Стеновой / воздуховод", 200, 150, 560, 0.0245, 2.0, 28.0, m_map["Арктос"]),
+            ("grille", "Решетка АМН-К 250 (круглая врезка)", "Стеновой / воздуховод", 250, 250, 900, 0.0380, 2.0, 30.0, m_map["Арктос"]),
+            ("grille", "Решетка вытяжная АМР-К 125", "Стеновой", 125, 45, 190, 0.0092, 2.2, 24.0, m_map["Лиссант"]),
+            ("valve", "Клапан ирисовый регулирующий КИР-160", "Канальный", 160, 50, 450, 0.0201, 1.5, 25.0, m_map["NED"]),
+            ("valve", "Клапан ирисовый регулирующий КИР-200", "Канальный", 200, 100, 750, 0.0314, 1.5, 27.0, m_map["NED"]),
+        ]
+        conn.executemany(
+            """
+            INSERT INTO terminal_catalog
+                (kind, model_name, mounting_type, connection_diameter_mm, min_flow_m3h, max_flow_m3h,
+                 face_area_m2, default_zeta, noise_dba_nom, manufacturer_id)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            terminal_rows,
+        )
+        # 5. Fans (round duct & radial fans across realistic operating envelopes)
+        fan_rows = [
+            ("K 100 M", "duct_round", 100, 50, 260, 180, 40, 310, 180, 32, 230, 38.0, 2.1, m_map["Systemair"]),
+            ("K 125 M", "duct_round", 125, 80, 350, 250, 50, 330, 200, 34, 230, 39.0, 2.3, m_map["Systemair"]),
+            ("K 160 XL", "duct_round", 160, 150, 720, 500, 60, 450, 260, 96, 230, 44.0, 3.3, m_map["Systemair"]),
+            ("K 200 XL", "duct_round", 200, 250, 1020, 750, 80, 520, 320, 145, 230, 47.0, 4.1, m_map["Systemair"]),
+            ("K 250 L", "duct_round", 250, 350, 1300, 950, 80, 560, 340, 175, 230, 49.0, 4.8, m_map["Systemair"]),
+            ("K 315 L", "duct_round", 315, 500, 1850, 1350, 100, 660, 410, 285, 230, 52.0, 6.2, m_map["Systemair"]),
+            ("ВКП-К 160", "duct_round", 160, 120, 650, 440, 50, 390, 230, 82, 230, 43.0, 3.2, m_map["Лиссант"]),
+            ("ВКП-К 200", "duct_round", 200, 200, 920, 680, 60, 460, 280, 130, 230, 46.0, 4.0, m_map["Лиссант"]),
+            ("ВКП-К 250", "duct_round", 250, 300, 1200, 880, 70, 520, 310, 165, 230, 48.0, 4.9, m_map["Лиссант"]),
+            ("ВКМ 315", "duct_round", 315, 450, 1700, 1250, 90, 620, 380, 260, 230, 51.0, 6.0, m_map["Вентс (Vents)"]),
+            ("ВКМ 355", "duct_round", 355, 800, 2850, 2100, 120, 720, 460, 480, 230, 56.0, 9.5, m_map["Вентс (Vents)"]),
+            ("ВР 80-75-3.15", "radial", 315, 900, 3600, 2500, 180, 880, 540, 750, 380, 62.0, 32.0, m_map["NED"]),
+            ("ВР 80-75-4.0", "radial", 400, 1500, 5800, 4200, 220, 1050, 680, 1100, 380, 66.0, 48.0, m_map["NED"]),
+        ]
+        conn.executemany(
+            """
+            INSERT INTO fan_catalog
+                (model_name, fan_type, connection_diameter_mm, min_flow_m3h, max_flow_m3h, nominal_flow_m3h,
+                 min_pressure_pa, max_pressure_pa, nominal_pressure_pa, power_w, voltage_v, noise_dba,
+                 weight_kg, manufacturer_id)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            fan_rows,
+        )

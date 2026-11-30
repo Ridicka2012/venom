@@ -1,0 +1,68 @@
+"""Domain enumerations for HVAC CAD MVP."""
+from __future__ import annotations
+from enum import StrEnum
+class SystemType(StrEnum):
+    SUPPLY = "supply"    # Приточная система (П)
+    EXHAUST = "exhaust"  # Вытяжная система (В)
+class DuctRenderMode(StrEnum):
+    SINGLE_LINE = "single_line"  # Однолинейная схема
+    DOUBLE_LINE = "double_line"  # Двухлинейное отображение в масштабе
+class FittingKind(StrEnum):
+    ELBOW_90 = "elbow_90"  # Отвод 90°
+    ELBOW_45 = "elbow_45"  # Отвод 45°
+    TEE = "tee"            # Тройник
+    REDUCER = "reducer"    # Переход концентрический
+class TerminalKind(StrEnum):
+    GRILLE = "grille"      # Вентиляционная решетка
+    DIFFUSER = "diffuser"  # Диффузор / анемостат
+    VALVE = "valve"        # Клапан / дроссель
+class FanType(StrEnum):
+    DUCT_ROUND = "duct_round"  # Канальный круглый
+    RADIAL = "radial"          # Радиальный (улитка)
+    ROOF = "roof"              # Крышный
+class NodeType(StrEnum):
+    FAN = "fan"            # Вентилятор / корень сети
+    JUNCTION = "junction"  # Узел разветвления (тройник)
+    ELBOW = "elbow"        # Поворот (отвод)
+    REDUCER = "reducer"    # Переход диаметра
+    TERMINAL = "terminal"  # Воздухораспределитель (решетка / диффузор)
+    OPEN_END = "open_end"  # Свободный конец / забор или выброс
+    SILENCER = "silencer"  # Шумоглушитель на прямом участке
+    COLLECTOR = "collector"        # Вытяжной коллектор (прямоугольный бокс)
+    ERV = "erv"                    # ПВУ (приточно-вытяжная установка с рекуперацией)
+    SUPPLY_UNIT = "supply_unit"    # Приточная установка
+    CROSS = "cross"                # Крестовина (четыре трубы)
+    DAMPER = "damper"              # Дроссель-клапан на прямом участке
+    UMBRELLA = "umbrella"          # Зонт вентиляционный (прямоугольный значок)
+# Узлы, которые рисуются прямоугольным боксом (трубы подходят к краю бокса)
+BOX_NODE_TYPES = frozenset(
+    {NodeType.COLLECTOR, NodeType.ERV, NodeType.SUPPLY_UNIT}
+)
+# Узлы-установки (с потерей давления и нагревателем)
+UNIT_NODE_TYPES = frozenset({NodeType.ERV, NodeType.SUPPLY_UNIT})
+class ReducerType(StrEnum):
+    """Тип перехода по каталогу Арктос."""
+    CENTRAL = "central"  # Тип 1: центральный (концентрический)
+    SIDE = "side"        # Тип 2: односторонний (одна стенка прямая)
+class ReducerFlatSide(StrEnum):
+    """У одностороннего перехода: с какой стороны прямая стенка (по ходу потока от большого Ø к малому)."""
+    LEFT = "left"
+    RIGHT = "right"
+class HeaterType(StrEnum):
+    WATER = "water"        # Водяной нагреватель
+    ELECTRIC = "electric"  # Электрический нагреватель
+class UnitPort(StrEnum):
+    """Патрубок установки, к которому подключена труба."""
+    SUPPLY = "supply"        # Приток (в сторону помещений)
+    EXHAUST = "exhaust"      # Вытяжка (из помещений)
+    INTAKE = "intake"        # Забор наружного воздуха (открытый)
+    DISCHARGE = "discharge"  # Выброс (открытый)
+class AirCalcMethod(StrEnum):
+    BY_EXCHANGE_RATE = "by_rate"            # По кратности воздухообмена
+    BY_OCCUPANTS = "by_people"              # По норме на 1 человека
+    MAX_OF_RATE_AND_PEOPLE = "max_rate_people"  # Максимум из двух методов (СП 60.13330)
+    MANUAL = "manual"                       # Ручной ввод
+class SheetFormat(StrEnum):
+    A3 = "A3"  # 420 x 297 мм (альбомная)
+    A2 = "A2"  # 594 x 420 мм (альбомная)
+    A1 = "A1"  # 841 x 594 мм (альбомная)
