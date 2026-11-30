@@ -1402,9 +1402,9 @@ class PropertiesDock(QDockWidget):
             item = self._current_item
             node = item.node
             node.label = self._node_label_edit.text().strip()
-            if self._node_flow_spin.isVisible():
+            if not self._node_flow_spin.isHidden():
                 node.flow_m3h = float(self._node_flow_spin.value())
-            if self._end_elbow_chk.isVisible():
+            if not self._end_elbow_chk.isHidden():
                 node.end_elbow_90 = bool(self._end_elbow_chk.isChecked())
             if node.node_type == NodeType.DAMPER:
                 node.damper_angle_deg = float(self._damper_angle_spin.value())
