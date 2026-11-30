@@ -1,12 +1,196 @@
-"""Room air exchange calculation kernel according to SP 60.13330.2020."""
+"""Room air exchange calculation kernel per SP 60.13330.2020, SP 54.13330.2022 & SP 118.13330.2022."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 
 from hvac_cad.domain.calc_models import RoomAirExchangeResult
-from hvac_cad.domain.enums import AirCalcMethod
+from hvac_cad.domain.enums import AirCalcMethod, RoomType
 from hvac_cad.domain.project_models import Room
+
+
+@dataclass(frozen=True, slots=True)
+class RoomTypeNormPreset:
+    """Normative parameters for a room category according to Russian HVAC codes."""
+
+    room_type: RoomType
+    label: str
+    default_name: str
+    norm_ref: str
+    mode: str  # "supply_clean" | "exhaust_wet" | "balanced" | "industrial"
+    default_occupants: int
+    default_norm_per_person_m3h: float
+    default_supply_rate_1h: float
+    default_exhaust_rate_1h: float
+    min_exhaust_m3h: float = 0.0
+    area_supply_norm_m3h_m2: float = 0.0
+
+
+ROOM_TYPE_PRESETS: dict[RoomType, RoomTypeNormPreset] = {
+    RoomType.BEDROOM: RoomTypeNormPreset(
+        room_type=RoomType.BEDROOM,
+        label="Спальня / детская",
+        default_name="Спальня",
+        norm_ref="СП 54.13330 табл. 9.1, СП 60.13330 Прил. И",
+        mode="supply_clean",
+        default_occupants=2,
+        default_norm_per_person_m3h=60.0,
+        default_supply_rate_1h=1.0,
+        default_exhaust_rate_1h=0.0,
+        min_exhaust_m3h=0.0,
+        area_supply_norm_m3h_m2=3.0,
+    ),
+    RoomType.LIVING_ROOM: RoomTypeNormPreset(
+        room_type=RoomType.LIVING_ROOM,
+        label="Гостиная / жилая комната",
+        default_name="Гостиная",
+        norm_ref="СП 54.13330 табл. 9.1, СП 60.13330 Прил. И",
+        mode="supply_clean",
+        default_occupants=3,
+        default_norm_per_person_m3h=60.0,
+        default_supply_rate_1h=1.0,
+        default_exhaust_rate_1h=0.0,
+        min_exhaust_m3h=0.0,
+        area_supply_norm_m3h_m2=3.0,
+    ),
+    RoomType.KITCHEN_ELECTRIC: RoomTypeNormPreset(
+        room_type=RoomType.KITCHEN_ELECTRIC,
+        label="Кухня (электроплита)",
+        default_name="Кухня",
+        norm_ref="СП 54.13330 табл. 9.1 (≥60 м³/ч)",
+        mode="exhaust_wet",
+        default_occupants=0,
+        default_norm_per_person_m3h=0.0,
+        default_supply_rate_1h=0.0,
+        default_exhaust_rate_1h=1.5,
+        min_exhaust_m3h=60.0,
+    ),
+    RoomType.KITCHEN_GAS: RoomTypeNormPreset(
+        room_type=RoomType.KITCHEN_GAS,
+        label="Кухня (газовая плита)",
+        default_name="Кухня с газ. плитой",
+        norm_ref="СП 54.13330 табл. 9.1 / СП 402.1325800 (≥100 м³/ч)",
+        mode="exhaust_wet",
+        default_occupants=0,
+        default_norm_per_person_m3h=0.0,
+        default_supply_rate_1h=0.0,
+        default_exhaust_rate_1h=1.5,
+        min_exhaust_m3h=100.0,
+    ),
+    RoomType.BATHROOM: RoomTypeNormPreset(
+        room_type=RoomType.BATHROOM,
+        label="Ванная / туалет (разд.)",
+        default_name="Ванная",
+        norm_ref="СП 54.13330 табл. 9.1 (≥25 м³/ч)",
+        mode="exhaust_wet",
+        default_occupants=0,
+        default_norm_per_person_m3h=0.0,
+        default_supply_rate_1h=0.0,
+        default_exhaust_rate_1h=1.5,
+        min_exhaust_m3h=25.0,
+    ),
+    RoomType.COMBINED_BATHROOM: RoomTypeNormPreset(
+        room_type=RoomType.COMBINED_BATHROOM,
+        label="Санузел совм. / душевая",
+        default_name="Санузел",
+        norm_ref="СП 54.13330 табл. 9.1 (≥50 м³/ч)",
+        mode="exhaust_wet",
+        default_occupants=0,
+        default_norm_per_person_m3h=0.0,
+        default_supply_rate_1h=0.0,
+        default_exhaust_rate_1h=2.0,
+        min_exhaust_m3h=50.0,
+    ),
+    RoomType.CORRIDOR_STORAGE: RoomTypeNormPreset(
+        room_type=RoomType.CORRIDOR_STORAGE,
+        label="Коридор / гардероб / кладовая",
+        default_name="Гардеробная",
+        norm_ref="СП 54.13330 табл. 9.1",
+        mode="exhaust_wet",
+        default_occupants=0,
+        default_norm_per_person_m3h=0.0,
+        default_supply_rate_1h=0.0,
+        default_exhaust_rate_1h=1.0,
+        min_exhaust_m3h=0.0,
+    ),
+    RoomType.OFFICE: RoomTypeNormPreset(
+        room_type=RoomType.OFFICE,
+        label="Офис / рабочий кабинет",
+        default_name="Офис",
+        norm_ref="СП 60.13330 Прил. И / СП 118.13330",
+        mode="balanced",
+        default_occupants=3,
+        default_norm_per_person_m3h=60.0,
+        default_supply_rate_1h=2.0,
+        default_exhaust_rate_1h=1.8,
+    ),
+    RoomType.MEETING_CLASSROOM: RoomTypeNormPreset(
+        room_type=RoomType.MEETING_CLASSROOM,
+        label="Переговорная / учебный класс",
+        default_name="Переговорная",
+        norm_ref="СП 118.13330 / СП 60.13330 Прил. И",
+        mode="balanced",
+        default_occupants=8,
+        default_norm_per_person_m3h=40.0,
+        default_supply_rate_1h=3.0,
+        default_exhaust_rate_1h=3.0,
+    ),
+    RoomType.RETAIL_CAFE: RoomTypeNormPreset(
+        room_type=RoomType.RETAIL_CAFE,
+        label="Торговый зал / зал кафе",
+        default_name="Торговый зал",
+        norm_ref="СП 118.13330 / СП 60.13330 Прил. И",
+        mode="balanced",
+        default_occupants=10,
+        default_norm_per_person_m3h=30.0,
+        default_supply_rate_1h=2.5,
+        default_exhaust_rate_1h=3.0,
+    ),
+    RoomType.PRODUCTION: RoomTypeNormPreset(
+        room_type=RoomType.PRODUCTION,
+        label="Производственное / цех",
+        default_name="Производственный цех",
+        norm_ref="СП 60.13330 п. 7.4, Прил. И (учёт V/чел)",
+        mode="industrial",
+        default_occupants=4,
+        default_norm_per_person_m3h=60.0,
+        default_supply_rate_1h=3.0,
+        default_exhaust_rate_1h=3.0,
+    ),
+    RoomType.PRODUCTION_HOT: RoomTypeNormPreset(
+        room_type=RoomType.PRODUCTION_HOT,
+        label="Горячий цех / мастерская",
+        default_name="Горячий цех",
+        norm_ref="СП 60.13330 п. 7.4 (разрежение В > П)",
+        mode="industrial",
+        default_occupants=4,
+        default_norm_per_person_m3h=60.0,
+        default_supply_rate_1h=6.0,
+        default_exhaust_rate_1h=8.0,
+    ),
+    RoomType.WAREHOUSE: RoomTypeNormPreset(
+        room_type=RoomType.WAREHOUSE,
+        label="Склад / техпомещение",
+        default_name="Склад",
+        norm_ref="СП 60.13330",
+        mode="balanced",
+        default_occupants=1,
+        default_norm_per_person_m3h=30.0,
+        default_supply_rate_1h=1.0,
+        default_exhaust_rate_1h=1.0,
+    ),
+    RoomType.CUSTOM: RoomTypeNormPreset(
+        room_type=RoomType.CUSTOM,
+        label="Прочее (свои нормы)",
+        default_name="Помещение",
+        norm_ref="СП 60.13330.2020",
+        mode="balanced",
+        default_occupants=2,
+        default_norm_per_person_m3h=60.0,
+        default_supply_rate_1h=1.0,
+        default_exhaust_rate_1h=1.0,
+    ),
+}
 
 
 @dataclass(slots=True)
@@ -19,61 +203,186 @@ class BuildingAirBalanceSummary:
     imbalance_m3h: float  # supply - exhaust
 
 
-def calculate_room_air_exchange(room: Room, update_room: bool = True) -> RoomAirExchangeResult:
-    """Calculate required supply and exhaust airflow for a room per SP 60.13330.2020.
+def get_room_type_preset(room_type: RoomType) -> RoomTypeNormPreset:
+    """Return normative preset for the given RoomType (defaults to CUSTOM if unknown)."""
+    return ROOM_TYPE_PRESETS.get(room_type, ROOM_TYPE_PRESETS[RoomType.CUSTOM])
 
-    Formulas (SP 60.13330.2020, Sec. 7.4 & Appendix И):
-    1. Room volume:
-       V = S * H  [m^3]
-    2. Airflow by air exchange rate (кратность воздухообмена):
-       L_sup_rate = n_sup * V  [m^3/h]
-       L_exh_rate = n_exh * V  [m^3/h]
-    3. Outdoor airflow by sanitary norm per occupant (Appendix И, Table И.1):
-       L_people = N * L_norm  [m^3/h]
-       (typically 60 m^3/h without natural ventilation, 30 m^3/h with operable windows)
-    4. Resulting airflow depending on selected method:
-       - BY_EXCHANGE_RATE: L_sup = L_sup_rate, L_exh = L_exh_rate
-       - BY_OCCUPANTS: L_sup = L_people, L_exh = L_people
-       - MAX_OF_RATE_AND_PEOPLE: L_sup = max(L_sup_rate, L_people),
-                                 L_exh = max(L_exh_rate, L_people)
-       - MANUAL: L_sup = manual_supply_m3h, L_exh = manual_exhaust_m3h
+
+def apply_room_type_preset(
+    room: Room,
+    room_type: RoomType,
+    *,
+    update_name_if_generic: bool = False,
+) -> Room:
+    """Apply normative default rates, occupant norm, and calculation method for a room type."""
+    preset = get_room_type_preset(room_type)
+    old_preset = get_room_type_preset(room.room_type)
+    room.room_type = room_type
+    room.occupants_count = preset.default_occupants
+    room.norm_flow_per_person_m3h = preset.default_norm_per_person_m3h
+    room.supply_rate_1h = preset.default_supply_rate_1h
+    room.exhaust_rate_1h = preset.default_exhaust_rate_1h
+    if room.calc_method == AirCalcMethod.MANUAL:
+        room.calc_method = AirCalcMethod.MAX_OF_RATE_AND_PEOPLE
+    if update_name_if_generic:
+        stripped = room.name.strip()
+        if (
+            not stripped
+            or stripped.lower().startswith("помещение")
+            or stripped == old_preset.default_name
+        ):
+            room.name = preset.default_name
+    return room
+
+
+def infer_room_type_from_name(name: str) -> RoomType | None:
+    """Infer RoomType from a Russian room name if unambiguous, else None."""
+    low = name.strip().lower()
+    if not low:
+        return None
+    if "кух" in low and "газ" in low:
+        return RoomType.KITCHEN_GAS
+    if "кух" in low or "столов" in low:
+        return RoomType.KITCHEN_ELECTRIC
+    if "спальн" in low or "детск" in low:
+        return RoomType.BEDROOM
+    if "гостин" in low or "жилая" in low or "жилое" in low:
+        return RoomType.LIVING_ROOM
+    if ("совм" in low and ("с/у" in low or "сануз" in low)) or "душев" in low or "постир" in low:
+        return RoomType.COMBINED_BATHROOM
+    if "ванн" in low or "туал" in low or "уборн" in low or "с/у" in low or "сануз" in low:
+        return RoomType.BATHROOM
+    if "корид" in low or "гардер" in low or "кладов" in low or "прихож" in low:
+        return RoomType.CORRIDOR_STORAGE
+    if ("горяч" in low and "цех" in low) or "свароч" in low or "мастерск" in low:
+        return RoomType.PRODUCTION_HOT
+    if "производ" in low or "цех" in low:
+        return RoomType.PRODUCTION
+    if "склад" in low or "техпомещ" in low or "венткамер" in low or "серверн" in low:
+        return RoomType.WAREHOUSE
+    if "переговор" in low or "класс" in low or "аудитор" in low or "конференц" in low:
+        return RoomType.MEETING_CLASSROOM
+    if "торгов" in low or "кафе" in low or "магазин" in low:
+        return RoomType.RETAIL_CAFE
+    if "офис" in low or "кабинет" in low:
+        return RoomType.OFFICE
+    return None
+
+
+def calculate_room_air_exchange(room: Room, update_room: bool = True) -> RoomAirExchangeResult:
+    """Calculate required supply and exhaust airflow for a room per SP 60.13330 / SP 54.13330.
+
+    Accounts simultaneously for:
+    1. Room volume V = S * H [m^3] and air-change rates n_sup, n_exh [1/h];
+    2. Occupants count N and specific outdoor air norm per person (including industrial
+       volume-per-worker check V/N < 20 m^3/person => >=30 m^3/h, 20..40 => >=20 m^3/h
+       per SP 60.13330.2020 Sec. 7.4 & Appendix И);
+    3. Room type regime:
+       - Clean residential rooms (bedroom, living room): supply = max(n_sup*V, N*L_p, 3*S if S/N<20, 0.35*V);
+         exhaust = 0 when n_exh == 0 (transfer to kitchen/WC), or max(n_exh*V, N*L_p) when n_exh > 0;
+       - Wet / kitchen / local-exhaust rooms (electric/gas kitchen, bathroom, combined WC, storage):
+         exhaust = max(min_fixture_exhaust, n_exh*V, N*L_p); supply = 0 when n_sup == 0 (transfer air);
+       - Balanced public/office & industrial rooms: independent channel evaluation per n_sup / n_exh.
     """
     if room.area_m2 <= 0 or room.height_m <= 0:
         raise ValueError(f"Room '{room.number} {room.name}' must have positive area and height.")
 
+    preset = get_room_type_preset(room.room_type)
     volume_m3 = room.area_m2 * room.height_m
-    supply_by_rate = max(0.0, room.supply_rate_1h) * volume_m3
-    exhaust_by_rate = max(0.0, room.exhaust_rate_1h) * volume_m3
-    flow_by_people = max(0, room.occupants_count) * max(0.0, room.norm_flow_per_person_m3h)
+    n_sup = max(0.0, room.supply_rate_1h)
+    n_exh = max(0.0, room.exhaust_rate_1h)
+    supply_by_rate = n_sup * volume_m3
+    exhaust_by_rate = n_exh * volume_m3
 
+    occupants = max(0, room.occupants_count)
+    eff_norm_per_person = max(0.0, room.norm_flow_per_person_m3h)
+    vol_per_person_note = ""
+    if preset.mode == "industrial" and occupants > 0:
+        vol_per_person = volume_m3 / occupants
+        sp_min_person = 30.0 if vol_per_person < 20.0 else (20.0 if vol_per_person <= 40.0 else 0.0)
+        if sp_min_person > eff_norm_per_person:
+            eff_norm_per_person = sp_min_person
+            vol_per_person_note = (
+                f", V/N={vol_per_person:.1f} м³/чел → норма ≥{sp_min_person:.0f} м³/ч·чел"
+            )
+        else:
+            vol_per_person_note = f", V/N={vol_per_person:.1f} м³/чел"
+
+    flow_by_people = occupants * eff_norm_per_person
+
+    supply_by_area = 0.0
+    if preset.area_supply_norm_m3h_m2 > 0:
+        if occupants == 0 or (room.area_m2 / occupants) < 20.0:
+            supply_by_area = max(preset.area_supply_norm_m3h_m2 * room.area_m2, 0.35 * volume_m3)
+        else:
+            supply_by_area = 0.35 * volume_m3
+
+    min_fixture_exhaust = preset.min_exhaust_m3h
     method = room.calc_method
+
     if method == AirCalcMethod.BY_EXCHANGE_RATE:
         req_supply = supply_by_rate
-        req_exhaust = exhaust_by_rate
+        req_exhaust = (
+            max(min_fixture_exhaust, exhaust_by_rate)
+            if (n_exh > 0 or min_fixture_exhaust > 0)
+            else 0.0
+        )
         note = (
-            f"По кратности (СП 60.13330): V={volume_m3:.1f} м³; "
-            f"Lп={room.supply_rate_1h:g}·{volume_m3:.1f}={supply_by_rate:.0f}, "
-            f"Lв={room.exhaust_rate_1h:g}·{volume_m3:.1f}={exhaust_by_rate:.0f} м³/ч"
+            f"{preset.label} ({preset.norm_ref}) — по кратности: V={volume_m3:.1f} м³; "
+            f"Lп={n_sup:g}·{volume_m3:.1f}={req_supply:.0f}, "
+            f"Lв={req_exhaust:.0f} м³/ч"
         )
     elif method == AirCalcMethod.BY_OCCUPANTS:
-        req_supply = flow_by_people
-        req_exhaust = flow_by_people
+        if preset.mode == "exhaust_wet":
+            req_supply = 0.0
+            req_exhaust = max(min_fixture_exhaust, flow_by_people)
+        elif preset.mode == "supply_clean":
+            req_supply = max(flow_by_people, supply_by_area)
+            req_exhaust = flow_by_people if n_exh > 0 else 0.0
+        else:
+            req_supply = flow_by_people
+            req_exhaust = flow_by_people
         note = (
-            f"По людям (СП 60.13330 Прил. И): "
-            f"L={room.occupants_count}·{room.norm_flow_per_person_m3h:g}={flow_by_people:.0f} м³/ч"
+            f"{preset.label} ({preset.norm_ref}) — по людям: "
+            f"N={occupants}·{eff_norm_per_person:g}={flow_by_people:.0f}{vol_per_person_note}; "
+            f"Lп={req_supply:.0f}, Lв={req_exhaust:.0f} м³/ч"
         )
     elif method == AirCalcMethod.MAX_OF_RATE_AND_PEOPLE:
-        req_supply = max(supply_by_rate, flow_by_people)
-        req_exhaust = max(exhaust_by_rate, flow_by_people)
-        note = (
-            f"Максимум (СП 60.13330): "
-            f"Lп=max({supply_by_rate:.0f}, {flow_by_people:.0f})={req_supply:.0f}, "
-            f"Lв=max({exhaust_by_rate:.0f}, {flow_by_people:.0f})={req_exhaust:.0f} м³/ч"
-        )
+        if preset.mode == "supply_clean":
+            req_supply = max(supply_by_rate, flow_by_people, supply_by_area)
+            req_exhaust = max(exhaust_by_rate, flow_by_people) if n_exh > 0 else 0.0
+            exh_desc = (
+                f"max({exhaust_by_rate:.0f}, {flow_by_people:.0f})={req_exhaust:.0f}"
+                if n_exh > 0
+                else "0 (переток в кухню/с/у)"
+            )
+            note = (
+                f"{preset.label} ({preset.norm_ref}): V={volume_m3:.1f} м³; "
+                f"Lп=max(кр:{supply_by_rate:.0f}, люд:{flow_by_people:.0f}, S:{supply_by_area:.0f})={req_supply:.0f}, "
+                f"Lв={exh_desc} м³/ч"
+            )
+        elif preset.mode == "exhaust_wet":
+            req_supply = supply_by_rate if n_sup > 0 else 0.0
+            req_exhaust = max(min_fixture_exhaust, exhaust_by_rate, flow_by_people)
+            sup_desc = f"{req_supply:.0f}" if n_sup > 0 else "0 (переток)"
+            note = (
+                f"{preset.label} ({preset.norm_ref}): V={volume_m3:.1f} м³; "
+                f"Lп={sup_desc}, "
+                f"Lв=max(мин:{min_fixture_exhaust:.0f}, кр:{exhaust_by_rate:.0f}, люд:{flow_by_people:.0f})={req_exhaust:.0f} м³/ч"
+            )
+        else:
+            both_zero = n_sup <= 0.0 and n_exh <= 0.0
+            req_supply = max(supply_by_rate, flow_by_people) if (n_sup > 0.0 or both_zero) else 0.0
+            req_exhaust = max(exhaust_by_rate, flow_by_people) if (n_exh > 0.0 or both_zero) else 0.0
+            note = (
+                f"{preset.label} ({preset.norm_ref}): V={volume_m3:.1f} м³{vol_per_person_note}; "
+                f"Lп={req_supply:.0f} (кр:{supply_by_rate:.0f}, люд:{flow_by_people:.0f}), "
+                f"Lв={req_exhaust:.0f} (кр:{exhaust_by_rate:.0f}, люд:{flow_by_people:.0f}) м³/ч"
+            )
     elif method == AirCalcMethod.MANUAL:
         req_supply = max(0.0, room.manual_supply_m3h)
         req_exhaust = max(0.0, room.manual_exhaust_m3h)
-        note = f"Задано вручную: Lп={req_supply:.0f}, Lв={req_exhaust:.0f} м³/ч"
+        note = f"{preset.label} — задано вручную: Lп={req_supply:.0f}, Lв={req_exhaust:.0f} м³/ч"
     else:
         raise ValueError(f"Unsupported air calculation method: {method}")
 
@@ -95,6 +404,9 @@ def calculate_room_air_exchange(room: Room, update_room: bool = True) -> RoomAir
         required_supply_m3h=req_supply,
         required_exhaust_m3h=req_exhaust,
         formula_note=note,
+        room_type_label=preset.label,
+        supply_by_area_m3h=round(supply_by_area, 1),
+        min_fixture_exhaust_m3h=round(min_fixture_exhaust, 1),
     )
 
 

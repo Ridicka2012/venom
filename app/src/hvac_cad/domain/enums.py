@@ -63,8 +63,27 @@ class UnitPort(StrEnum):
 class AirCalcMethod(StrEnum):
     BY_EXCHANGE_RATE = "by_rate"            # По кратности воздухообмена
     BY_OCCUPANTS = "by_people"              # По норме на 1 человека
-    MAX_OF_RATE_AND_PEOPLE = "max_rate_people"  # Максимум из двух методов (СП 60.13330)
+    MAX_OF_RATE_AND_PEOPLE = "max_rate_people"  # По нормам СП (макс. из кратности, людей, площади и мин. вытяжки)
     MANUAL = "manual"                       # Ручной ввод
+
+
+class RoomType(StrEnum):
+    """Типы помещений по СП 60.13330.2020, СП 54.13330.2022 и СП 118.13330.2022."""
+
+    BEDROOM = "bedroom"                      # Спальня / детская
+    LIVING_ROOM = "living_room"              # Гостиная / жилая комната
+    KITCHEN_ELECTRIC = "kitchen_electric"    # Кухня с электроплитой
+    KITCHEN_GAS = "kitchen_gas"              # Кухня с газовой плитой
+    BATHROOM = "bathroom"                    # Ванная / туалет (раздельный)
+    COMBINED_BATHROOM = "combined_bathroom"  # Санузел совмещённый / душевая
+    CORRIDOR_STORAGE = "corridor_storage"    # Коридор / гардеробная / кладовая
+    OFFICE = "office"                        # Офис / рабочий кабинет
+    MEETING_CLASSROOM = "meeting_classroom"  # Переговорная / учебный класс
+    RETAIL_CAFE = "retail_cafe"              # Торговый зал / зал кафе
+    PRODUCTION = "production"                # Производственное помещение / цех
+    PRODUCTION_HOT = "production_hot"        # Горячий цех / мастерская с вредностями
+    WAREHOUSE = "warehouse"                  # Складское / техническое помещение
+    CUSTOM = "custom"                        # Прочее помещение (свои параметры)
 class SheetFormat(StrEnum):
     A3 = "A3"  # 420 x 297 мм (альбомная)
     A2 = "A2"  # 594 x 420 мм (альбомная)

@@ -9,6 +9,7 @@ from hvac_cad.domain.enums import (
     NodeType,
     ReducerFlatSide,
     ReducerType,
+    RoomType,
     SheetFormat,
     SystemType,
     UnitPort,
@@ -262,14 +263,15 @@ class ProjectRepository:
                 cur = self.conn.execute(
                     """
                     INSERT INTO rooms
-                        (number, name, area_m2, height_m, occupants_count, norm_flow_per_person_m3h,
+                        (number, name, room_type, area_m2, height_m, occupants_count, norm_flow_per_person_m3h,
                          supply_rate_1h, exhaust_rate_1h, calc_method, manual_supply_m3h,
                          manual_exhaust_m3h, calc_supply_m3h, calc_exhaust_m3h, polygon_json)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         room.number,
                         room.name,
+                        _enum_value(room.room_type),
                         room.area_m2,
                         room.height_m,
                         room.occupants_count,
@@ -289,7 +291,7 @@ class ProjectRepository:
                 self.conn.execute(
                     """
                     UPDATE rooms
-                    SET number = ?, name = ?, area_m2 = ?, height_m = ?, occupants_count = ?,
+                    SET number = ?, name = ?, room_type = ?, area_m2 = ?, height_m = ?, occupants_count = ?,
                         norm_flow_per_person_m3h = ?, supply_rate_1h = ?, exhaust_rate_1h = ?,
                         calc_method = ?, manual_supply_m3h = ?, manual_exhaust_m3h = ?,
                         calc_supply_m3h = ?, calc_exhaust_m3h = ?, polygon_json = ?
@@ -298,6 +300,7 @@ class ProjectRepository:
                     (
                         room.number,
                         room.name,
+                        _enum_value(room.room_type),
                         room.area_m2,
                         room.height_m,
                         room.occupants_count,
@@ -433,10 +436,16 @@ class ProjectRepository:
         )
     @staticmethod
     def _row_to_room(r: sqlite3.Row) -> Room:
+        raw_type = r["room_type"] if "room_type" in r.keys() else RoomType.CUSTOM.value
+        try:
+            room_type = RoomType(raw_type)
+        except ValueError:
+            room_type = RoomType.CUSTOM
         return Room(
             id=r["id"],
             number=r["number"],
             name=r["name"],
+            room_type=room_type,
             area_m2=r["area_m2"],
             height_m=r["height_m"],
             occupants_count=r["occupants_count"],

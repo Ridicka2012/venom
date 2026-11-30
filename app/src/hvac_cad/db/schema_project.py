@@ -48,6 +48,7 @@ CREATE TABLE IF NOT EXISTS rooms (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     number TEXT NOT NULL,
     name TEXT NOT NULL,
+    room_type TEXT NOT NULL DEFAULT 'custom',
     area_m2 REAL NOT NULL CHECK (area_m2 > 0),
     height_m REAL NOT NULL CHECK (height_m > 0),
     occupants_count INTEGER NOT NULL DEFAULT 0 CHECK (occupants_count >= 0),
@@ -156,6 +157,11 @@ def init_project_schema(conn: sqlite3.Connection) -> None:
         conn.execute(
             "ALTER TABLE network_nodes ADD COLUMN end_elbow_90 INTEGER NOT NULL DEFAULT 1 "
             "CHECK (end_elbow_90 IN (0, 1))"
+        )
+    room_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(rooms)").fetchall()}
+    if "room_type" not in room_cols:
+        conn.execute(
+            "ALTER TABLE rooms ADD COLUMN room_type TEXT NOT NULL DEFAULT 'custom'"
         )
     cur = conn.execute(
         "SELECT version FROM schema_version WHERE version = ?",

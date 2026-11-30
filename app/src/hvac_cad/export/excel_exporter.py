@@ -32,7 +32,7 @@ def export_project_to_excel(
     ws1.append([f"Расчёт воздухообмена (СП 60.13330.2020) — {project.meta.project_code} {project.meta.project_name}"])
     ws1["A1"].font = Font(name="Calibri", size=12, bold=True)
     headers1 = [
-        "№ пом.", "Наименование", "S, м²", "H, м", "V, м³",
+        "№ пом.", "Наименование", "Тип помещения", "S, м²", "H, м", "V, м³",
         "Люди, чел.", "Кратн. П", "Кратн. В", "Приток, м³/ч", "Вытяжка, м³/ч", "Примечание",
     ]
     ws1.append(headers1)
@@ -49,17 +49,17 @@ def export_project_to_excel(
         tot_s += res.required_supply_m3h
         tot_e += res.required_exhaust_m3h
         ws1.append([
-            room.number, room.name, room.area_m2, room.height_m, res.volume_m3,
+            room.number, room.name, res.room_type_label, room.area_m2, room.height_m, res.volume_m3,
             room.occupants_count, room.supply_rate_1h, room.exhaust_rate_1h,
             res.required_supply_m3h, res.required_exhaust_m3h, res.formula_note,
         ])
-    ws1.append(["", "ИТОГО:", "", "", "", "", "", "", tot_s, tot_e, ""])
+    ws1.append(["", "ИТОГО:", "", "", "", "", "", "", "", tot_s, tot_e, ""])
     for row in ws1.iter_rows(min_row=3, max_row=ws1.max_row, max_col=len(headers1)):
         for cell in row:
             cell.border = border
     ws1.cell(row=ws1.max_row, column=2).font = bold_font
-    ws1.cell(row=ws1.max_row, column=9).font = bold_font
     ws1.cell(row=ws1.max_row, column=10).font = bold_font
+    ws1.cell(row=ws1.max_row, column=11).font = bold_font
     # --- Sheet 2: Equipment Specification ---
     ws2 = wb.create_sheet("Спецификация")
     ws2.append(["Спецификация оборудования, изделий и материалов (ГОСТ 21.110-2013)"])

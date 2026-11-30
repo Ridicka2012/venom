@@ -15,6 +15,7 @@ from hvac_cad.domain.enums import (
     NodeType,
     ReducerFlatSide,
     ReducerType,
+    RoomType,
     SheetFormat,
     SystemType,
     UnitPort,
@@ -61,10 +62,11 @@ class UnderlayPlan:
     mm_per_px: float = 10.0  # По умолчанию 1 px = 10 мм до калибровки
 @dataclass(slots=True)
 class Room:
-    """Room parameters for air exchange calculation per SP 60.13330.2020."""
+    """Room parameters for air exchange calculation per SP 60.13330.2020 / SP 54.13330."""
     id: int | None = None
     number: str = "101"
     name: str = "Помещение"
+    room_type: RoomType = RoomType.CUSTOM
     area_m2: float = 20.0
     height_m: float = 3.0
     occupants_count: int = 2

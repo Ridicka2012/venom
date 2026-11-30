@@ -19,6 +19,9 @@ class RoomAirExchangeResult:
     required_supply_m3h: float
     required_exhaust_m3h: float
     formula_note: str = ""
+    room_type_label: str = ""
+    supply_by_area_m3h: float = 0.0
+    min_fixture_exhaust_m3h: float = 0.0
 
 
 @dataclass(slots=True)
