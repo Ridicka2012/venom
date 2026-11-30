@@ -7,10 +7,16 @@ from hvac_cad.calc.air_exchange import (
     calculate_room_air_exchange,
 )
 from hvac_cad.calc.fan_selection import select_fans_for_network
-from hvac_cad.calc.local_resistance import calc_elbow_zeta, calc_reducer_zeta, calc_tee_zeta
+from hvac_cad.calc.local_resistance import (
+    calc_damper_zeta,
+    calc_elbow_zeta,
+    calc_reducer_zeta,
+    calc_tee_zeta,
+)
 
 __all__ = [
     "BuildingAirBalanceSummary",
+    "calc_damper_zeta",
     "calc_elbow_zeta",
     "calc_friction_factor_altshul",
     "calc_reducer_zeta",

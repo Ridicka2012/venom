@@ -25,6 +25,7 @@ BOX_TITLES: dict[NodeType, str] = {
     NodeType.COLLECTOR: "Коллектор",
     NodeType.ERV: "ПВУ",
     NodeType.SUPPLY_UNIT: "Приточная установка",
+    NodeType.UMBRELLA: "Зонт вытяжной",
 }
 
 
@@ -139,7 +140,7 @@ def attach_point(node: NetworkNode, other: Point, port: UnitPort | None) -> Poin
         p = box_ports(node).get(port)
         if p is not None:
             return p[0]
-    if node.node_type == NodeType.COLLECTOR:
+    if node.node_type in (NodeType.COLLECTOR, NodeType.UMBRELLA):
         att = collector_attach(node, other)
         if att is not None:
             return att[0]

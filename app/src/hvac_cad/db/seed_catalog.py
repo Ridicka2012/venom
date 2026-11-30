@@ -19,6 +19,17 @@ SILENCER_LENGTH_SPECS: tuple[tuple[int, float, float], ...] = (
 OLD_MAKER_NAME = "Урал-Вент (ГОСТ)"
 ARKTOS_MAKER_NAME = "Арктос"
 ARKTOS_CHECK_DIAMETER_MM = 1250  # если такого воздуховода нет, каталог ещё старый
+
+# Стандартные отводы Арктос: (kind, угол°, базовый КМС ζ при R/D=1.0)
+ARKTOS_ELBOW_SPECS: tuple[tuple[str, int, float], ...] = (
+    ("elbow_90", 90, 0.24),
+    ("elbow_60", 60, 0.19),
+    ("elbow_45", 45, 0.15),
+    ("elbow_30", 30, 0.11),
+    ("elbow_15", 15, 0.06),
+)
+
+
 def seed_catalog_if_empty(conn: sqlite3.Connection) -> bool:
     """Populate catalog.db with baseline HVAC data where tables are empty.
     Returns True if anything was seeded, False if all data already existed.
@@ -32,7 +43,46 @@ def seed_catalog_if_empty(conn: sqlite3.Connection) -> bool:
         seeded = True
     if _upgrade_to_arktos_if_needed(conn):
         seeded = True
+    if _seed_missing_elbows(conn):
+        seeded = True
     return seeded
+
+
+def _seed_missing_elbows(conn: sqlite3.Connection) -> bool:
+    """Дозаполнить отсутствующие отводы 15°, 30°, 45°, 60°, 90° в существующем catalog.db."""
+    existing_pairs = {
+        (str(r[0]), int(r[1]))
+        for r in conn.execute(
+            "SELECT kind, diameter_mm FROM fitting_catalog WHERE kind LIKE 'elbow_%'"
+        ).fetchall()
+    }
+    needed: list[tuple[str, int, float, int]] = []
+    for kind, angle, zeta in ARKTOS_ELBOW_SPECS:
+        for diam in STANDARD_ROUND_DIAMETERS_MM:
+            if (kind, diam) not in existing_pairs:
+                needed.append((kind, angle, zeta, diam))
+    if not needed:
+        return False
+    with transaction(conn):
+        conn.execute(
+            "INSERT OR IGNORE INTO manufacturers (name, country, website) VALUES (?, ?, ?)",
+            (ARKTOS_MAKER_NAME, "Россия", "https://arktika.ru"),
+        )
+        arktos_id = conn.execute(
+            "SELECT id FROM manufacturers WHERE name = ?", (ARKTOS_MAKER_NAME,)
+        ).fetchone()[0]
+        conn.executemany(
+            """
+            INSERT INTO fitting_catalog
+                (kind, name, diameter_mm, diameter2_mm, angle_deg, radius_ratio, default_zeta, manufacturer_id)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            [
+                (kind, f"Отвод {angle}° Ø{diam}", diam, None, float(angle), 1.0, zeta, arktos_id)
+                for kind, angle, zeta, diam in needed
+            ],
+        )
+    return True
 def _upgrade_to_arktos_if_needed(conn: sqlite3.Connection) -> bool:
     """Заменить старые воздуховоды и фасонные части (Урал-Вент) на каталог Арктос."""
     try:
@@ -86,15 +136,21 @@ def _insert_arktos_round_catalog(conn: sqlite3.Connection, maker_id: int) -> Non
         """,
         duct_rows,
     )
+    existing_elbows = {
+        (str(r[0]), int(r[1]))
+        for r in conn.execute(
+            "SELECT kind, diameter_mm FROM fitting_catalog WHERE kind LIKE 'elbow_%'"
+        ).fetchall()
+    }
     fitting_rows = []
-    # Отводы 90° и 45°
+    # Отводы 90°, 60°, 45°, 30°, 15°
     for diam in STANDARD_ROUND_DIAMETERS_MM:
-        fitting_rows.append((
-            "elbow_90", f"Отвод 90° Ø{diam}", diam, None, 90.0, 1.0, 0.24, maker_id,
-        ))
-        fitting_rows.append((
-            "elbow_45", f"Отвод 45° Ø{diam}", diam, None, 45.0, 1.0, 0.15, maker_id,
-        ))
+        for kind, angle, zeta in ARKTOS_ELBOW_SPECS:
+            if (kind, diam) in existing_elbows:
+                continue
+            fitting_rows.append((
+                kind, f"Отвод {angle}° Ø{diam}", diam, None, float(angle), 1.0, zeta, maker_id,
+            ))
     # Тройники: все пары диаметров из каталога
     for (d_main, d_branch) in sorted(TEE_DIMENSIONS_MM):
         if d_main == d_branch:

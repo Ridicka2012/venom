@@ -17,9 +17,16 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from hvac_cad.config import CATALOG_MANUFACTURER, STANDARD_ROUND_DIAMETERS_MM
+from hvac_cad.calc.local_resistance import calc_damper_zeta, calc_elbow_zeta
+from hvac_cad.config import (
+    CATALOG_MANUFACTURER,
+    DEFAULT_ELBOW_RADIUS_RATIO,
+    STANDARD_ELBOW_ANGLES_DEG,
+    STANDARD_ROUND_DIAMETERS_MM,
+)
 from hvac_cad.domain.arktos_data import (
     cross_dimensions_mm,
+    elbow_length_mm,
     reducer_length_mm,
     tee_dimensions_mm,
 )
@@ -29,6 +36,7 @@ from hvac_cad.domain.project_models import (
     DEFAULT_COLLECTOR_ZETA,
     DEFAULT_HEATER_LOSS_PA,
     DEFAULT_RECOVERY_EFF_PCT,
+    DEFAULT_UMBRELLA_ZETA,
     DEFAULT_UNIT_LOSS_PA,
     DuctSegment,
     NetworkNode,
@@ -152,6 +160,22 @@ class FittingPreviewWidget(QWidget):
             "H": float(height_mm),
         }
         self.update()
+    def set_elbow(self, angle_deg: int, diameter_mm: int, length_mm: float) -> None:
+        self._mode = "elbow"
+        self._params = {
+            "angle": int(angle_deg),
+            "diam": int(diameter_mm),
+            "L": float(length_mm),
+        }
+        self.update()
+    def set_damper(self, diameter_mm: int, angle_deg: float, zeta: float) -> None:
+        self._mode = "damper"
+        self._params = {
+            "diam": int(diameter_mm),
+            "angle": float(angle_deg),
+            "zeta": float(zeta),
+        }
+        self.update()
     def clear(self) -> None:
         self._mode = None
         self._params.clear()
@@ -186,6 +210,10 @@ class FittingPreviewWidget(QWidget):
             self._paint_tee(painter, w, h)
         elif self._mode == "cross":
             self._paint_cross(painter, w, h)
+        elif self._mode == "elbow":
+            self._paint_elbow(painter, w, h)
+        elif self._mode == "damper":
+            self._paint_damper(painter, w, h)
     def _paint_reducer(self, painter: QPainter, w: float, h: float) -> None:
         """Переход на горизонтальной (или наклонной) трубе."""
         d1 = max(self._params.get("d1", 160), 1)
@@ -539,6 +567,93 @@ class FittingPreviewWidget(QWidget):
             int(Qt.AlignmentFlag.AlignCenter | Qt.AlignmentFlag.AlignVCenter),
             f"L = {l_val:.0f} мм,  H = {h_val:.0f} мм",
         )
+    def _paint_elbow(self, painter: QPainter, w: float, h: float) -> None:
+        angle = int(self._params.get("angle", 90))
+        diam = int(self._params.get("diam", 160))
+        l_val = float(self._params.get("L", diam))
+        rad = math.radians(max(15, min(90, angle)))
+        r_mid = 44.0
+        half_d = 15.0
+        cx = w / 2.0 - 18.0
+        cy = 96.0
+        # Центр дуги (cx, cy - r_mid), вход снизу-слева горизонтально, поворот вверх на угол rad
+        arc_cx = cx
+        arc_cy = cy - r_mid
+        outer_pts: list[QPointF] = []
+        inner_pts: list[QPointF] = []
+        axis_pts: list[QPointF] = []
+        steps = 20
+        for i in range(steps + 1):
+            t = (i / steps) * rad
+            ang = math.pi / 2.0 - t
+            ca, sa = math.cos(ang), math.sin(ang)
+            outer_pts.append(QPointF(arc_cx + (r_mid + half_d) * ca, arc_cy + (r_mid + half_d) * sa))
+            inner_pts.append(QPointF(arc_cx + (r_mid - half_d) * ca, arc_cy + (r_mid - half_d) * sa))
+            axis_pts.append(QPointF(arc_cx + r_mid * ca, arc_cy + r_mid * sa))
+        poly = QPolygonF(outer_pts + list(reversed(inner_pts)))
+        painter.setPen(QPen(QColor("#334155"), 1.5))
+        painter.setBrush(QBrush(QColor("#E2E8F0")))
+        painter.drawPolygon(poly)
+        painter.setPen(QPen(QColor("#94A3B8"), 1.0, Qt.PenStyle.DashDotLine))
+        painter.drawPolyline(QPolygonF(axis_pts))
+        painter.setFont(QFont("Segoe UI", 8, QFont.Weight.Medium))
+        painter.setPen(QColor("#0F172A"))
+        painter.drawText(
+            QRectF(8, h - 19, w - 16, 16),
+            int(Qt.AlignmentFlag.AlignCenter | Qt.AlignmentFlag.AlignVCenter),
+            f"КО-У-{angle}-{diam}  (Ø{diam}, α={angle}°, L={l_val:.0f} мм)",
+        )
+    def _paint_damper(self, painter: QPainter, w: float, h: float) -> None:
+        diam = int(self._params.get("diam", 160))
+        angle = float(self._params.get("angle", 0.0))
+        zeta = float(self._params.get("zeta", 0.2))
+        cx = w / 2.0
+        cy = 68.0
+        hl = 34.0
+        hw = 24.0
+        painter.setPen(QPen(QColor("#334155"), 1.5))
+        painter.setBrush(QBrush(QColor("#E2E8F0")))
+        painter.drawRect(QRectF(cx - hl, cy - hw, 2 * hl, 2 * hw))
+        painter.drawLine(QPointF(cx - hl, cy - hw - 6), QPointF(cx - hl, cy + hw + 6))
+        painter.drawLine(QPointF(cx + hl, cy - hw - 6), QPointF(cx + hl, cy + hw + 6))
+        painter.drawLine(QPointF(cx, cy - hw), QPointF(cx, cy - hw - 14))
+        painter.drawLine(QPointF(cx - 8, cy - hw - 14), QPointF(cx + 8, cy - hw - 14))
+        vis_rad = math.radians(22.0 + (max(0.0, min(90.0, angle)) / 90.0) * 68.0)
+        bl = hw * 0.86
+        painter.setPen(QPen(QColor("#DC2626" if angle >= 75.0 else "#1E40AF"), 2.4))
+        painter.drawLine(
+            QPointF(cx - math.cos(vis_rad) * bl, cy - math.sin(vis_rad) * bl),
+            QPointF(cx + math.cos(vis_rad) * bl, cy + math.sin(vis_rad) * bl),
+        )
+        painter.setPen(QPen(QColor("#334155"), 1.2))
+        painter.setBrush(QBrush(QColor("#FFFFFF")))
+        painter.drawEllipse(QPointF(cx, cy), 4.0, 4.0)
+        painter.setFont(QFont("Segoe UI", 8, QFont.Weight.Medium))
+        painter.setPen(QColor("#0F172A"))
+        painter.drawText(
+            QRectF(8, h - 19, w - 16, 16),
+            int(Qt.AlignmentFlag.AlignCenter | Qt.AlignmentFlag.AlignVCenter),
+            f"РВК-{diam}: α = {angle:.0f}°,  ζ = {zeta:.2f}",
+        )
+def _analyze_elbow_node(
+    node: NetworkNode,
+    incident_items: list[DuctGraphicsItem],
+) -> tuple[int, int, int] | None:
+    """Определяет параметры отвода: (угол°, Ø мм, L мм)."""
+    if len(incident_items) != 2:
+        return None
+    d_max = max(int(it.segment.diameter_mm) for it in incident_items)
+    v1 = incident_items[0].dir_from_node(node.id)
+    v2 = incident_items[1].dir_from_node(node.id)
+    if v1 is None or v2 is None:
+        return None
+    dot = max(-1.0, min(1.0, v1[0] * v2[0] + v1[1] * v2[1]))
+    turn_deg = 180.0 - math.degrees(math.acos(dot))
+    if turn_deg < 7.5:
+        return None
+    angle = min((int(a) for a in STANDARD_ELBOW_ANGLES_DEG), key=lambda a: abs(float(a) - turn_deg))
+    l_val = int(round(elbow_length_mm(angle, d_max)))
+    return angle, d_max, l_val
 def _analyze_tee_node(
     node: NetworkNode,
     incident_items: list[DuctGraphicsItem],
@@ -666,7 +781,29 @@ class PropertiesDock(QDockWidget):
         self._fitting_info.setWordWrap(True)
         # Чертёж с размерами фасонной детали
         self._preview_widget = FittingPreviewWidget()
-        # Box fields (коллектор, ПВУ, приточная установка)
+        # Отвод (выбор стандартного угла поворота)
+        self._elbow_angle_combo = QComboBox()
+        for ang in sorted(STANDARD_ELBOW_ANGLES_DEG):
+            self._elbow_angle_combo.addItem(f"{ang}° (КО-У-{ang})", int(ang))
+        # Дроссель-клапан
+        self._damper_angle_spin = QDoubleSpinBox()
+        self._damper_angle_spin.setRange(0.0, 90.0)
+        self._damper_angle_spin.setDecimals(0)
+        self._damper_angle_spin.setSingleStep(5.0)
+        self._damper_angle_spin.setSuffix(" °")
+        self._damper_angle_spin.setToolTip(
+            "Угол поворота заслонки дроссель-клапана:\n"
+            "0° — полностью открыт, 90° — закрыт."
+        )
+        self._damper_angle_spin.valueChanged.connect(self._on_damper_ui_changed)
+        self._damper_manual_zeta_chk = QCheckBox("Задать КМС вручную")
+        self._damper_manual_zeta_chk.toggled.connect(self._on_damper_ui_changed)
+        self._damper_zeta_spin = QDoubleSpinBox()
+        self._damper_zeta_spin.setRange(0.0, 5000.0)
+        self._damper_zeta_spin.setDecimals(2)
+        self._damper_zeta_spin.setSingleStep(0.5)
+        self._damper_zeta_spin.valueChanged.connect(self._on_damper_ui_changed)
+        # Box fields (коллектор, зонт вытяжной, ПВУ, приточная установка)
         self._box_w_spin = QDoubleSpinBox()
         self._box_w_spin.setRange(100.0, 6000.0)
         self._box_w_spin.setDecimals(0)
@@ -682,8 +819,7 @@ class PropertiesDock(QDockWidget):
         self._collector_zeta_spin.setDecimals(2)
         self._collector_zeta_spin.setSingleStep(0.1)
         self._collector_zeta_spin.setToolTip(
-            "Коэффициент местного сопротивления коллектора (слияние потоков).\n"
-            "По умолчанию 1.0."
+            "Коэффициент местного сопротивления коллектора или вытяжного зонта."
         )
         self._unit_loss_spin = QDoubleSpinBox()
         self._unit_loss_spin.setRange(0.0, 5000.0)
@@ -723,11 +859,15 @@ class PropertiesDock(QDockWidget):
         self._form.addRow("Доп. КМС (ζ):", self._zeta_extra_spin)
         self._form.addRow("Маркировка узла:", self._node_label_edit)
         self._form.addRow("Расход на узле:", self._node_flow_spin)
+        self._form.addRow("Угол отвода:", self._elbow_angle_combo)
+        self._form.addRow("Угол закрытия (0°=откр.):", self._damper_angle_spin)
+        self._form.addRow("КМС клапана:", self._damper_manual_zeta_chk)
+        self._form.addRow("Значение КМС (ζ):", self._damper_zeta_spin)
         self._form.addRow("Тип перехода:", self._red_type_combo)
         self._form.addRow("Переход прижат:", self._red_side_combo)
         self._form.addRow("Ширина:", self._box_w_spin)
         self._form.addRow("Высота:", self._box_h_spin)
-        self._form.addRow("КМС коллектора (ζ):", self._collector_zeta_spin)
+        self._form.addRow("КМС узла (ζ):", self._collector_zeta_spin)
         self._form.addRow("Потеря давления установки:", self._unit_loss_spin)
         self._form.addRow("КПД рекуперации:", self._recovery_spin)
         self._form.addRow("Нагреватель:", self._heater_chk)
@@ -751,6 +891,7 @@ class PropertiesDock(QDockWidget):
         self._preview_widget.setVisible(False)
         self._set_box_fields_visible(False, False, False)
         self._set_reducer_fields_visible(False)
+        self._set_elbow_damper_fields_visible(False, False)
         self.setWidget(root)
     def bind_callbacks(self, on_save_segment, on_save_node) -> None:
         self._on_save_segment = on_save_segment
@@ -846,6 +987,39 @@ class PropertiesDock(QDockWidget):
         self._show_row(self._red_type_combo, vis)
         self._update_side_row()
         self._red_info.setVisible(vis)
+
+    def _set_elbow_damper_fields_visible(self, is_elbow: bool, is_damper: bool) -> None:
+        self._show_row(self._elbow_angle_combo, is_elbow)
+        self._show_row(self._damper_angle_spin, is_damper)
+        self._show_row(self._damper_manual_zeta_chk, is_damper)
+        self._show_row(self._damper_zeta_spin, is_damper and self._damper_manual_zeta_chk.isChecked())
+
+    def _on_damper_ui_changed(self) -> None:
+        item = self._current_item
+        if not isinstance(item, NodeGraphicsItem) or item.node.node_type != NodeType.DAMPER:
+            return
+        manual = self._damper_manual_zeta_chk.isChecked()
+        self._show_row(self._damper_zeta_spin, manual)
+        angle = float(self._damper_angle_spin.value())
+        auto_zeta = calc_damper_zeta(angle)
+        if not manual:
+            self._damper_zeta_spin.blockSignals(True)
+            self._damper_zeta_spin.setValue(auto_zeta)
+            self._damper_zeta_spin.blockSignals(False)
+        zeta_eff = float(self._damper_zeta_spin.value()) if manual else auto_zeta
+        sc = item.scene()
+        ducts = sc.incident_ducts(item.node.id) if (sc and hasattr(sc, "incident_ducts")) else []
+        diam = max((int(it.segment.diameter_mm) for it in ducts), default=160)
+        self._fitting_info.setText(
+            f"Обозначение: РВК-{diam}\n"
+            f"Изготовитель: {CATALOG_MANUFACTURER}\n"
+            f"Диаметр: Ø{diam} мм\n"
+            f"Угол закрытия: {angle:.0f}° ({'закрыт' if angle >= 85 else 'открыт' if angle <= 1 else 'дросселирование'})\n"
+            f"КМС клапана (ζ): {zeta_eff:.2f}"
+        )
+        self._fitting_info.setVisible(True)
+        self._preview_widget.set_damper(diam, angle, zeta_eff)
+        self._preview_widget.setVisible(True)
     def _silencer_text(self, item: NodeGraphicsItem) -> str:
         sc = item.scene()
         info = None
@@ -895,6 +1069,7 @@ class PropertiesDock(QDockWidget):
             self._set_node_fields_visible(False, show_flow=False)
             self._set_box_fields_visible(False, False, False)
             self._set_reducer_fields_visible(False)
+            self._set_elbow_damper_fields_visible(False, False)
             self._sil_info.setVisible(False)
             idx = self._diam_combo.findData(seg.diameter_mm)
             if idx >= 0:
@@ -911,22 +1086,32 @@ class PropertiesDock(QDockWidget):
             incident_ducts = sc.incident_ducts(node.id) if (sc and hasattr(sc, "incident_ducts")) else []
             is_sil = node.node_type == NodeType.SILENCER
             is_red = node.node_type == NodeType.REDUCER
+            is_damper = node.node_type == NodeType.DAMPER
+            is_elbow_node = node.node_type == NodeType.ELBOW
             is_box = bool(node.is_box)
             is_collector = node.node_type == NodeType.COLLECTOR
+            is_umbrella = node.node_type == NodeType.UMBRELLA
             is_unit = node.node_type in (NodeType.ERV, NodeType.SUPPLY_UNIT)
             is_erv = node.node_type == NodeType.ERV
-            # Анализ фасонных узлов (тройник, крестовина)
+            # Анализ фасонных узлов (отвод, тройник, крестовина)
+            elbow_info = None
             tee_info = None
             cross_info = None
-            if not is_sil and not is_red and not is_box:
+            if not is_sil and not is_red and not is_damper and not is_box:
+                if is_elbow_node:
+                    elbow_info = _analyze_elbow_node(node, incident_ducts)
                 if len(incident_ducts) == 3:
                     tee_info = _analyze_tee_node(node, incident_ducts)
                 elif len(incident_ducts) >= 4 or node.node_type == NodeType.CROSS:
                     cross_info = _analyze_cross_node(node, incident_ducts)
             if is_sil:
                 self._header.setText(f"Шумоглушитель #{node.id or '-'}")
+            elif is_damper:
+                self._header.setText(f"Дроссель-клапан #{node.id or '-'}")
             elif is_red:
                 self._header.setText(f"Переход между диаметрами #{node.id or '-'}")
+            elif elbow_info is not None:
+                self._header.setText(f"Отвод {elbow_info[0]}° (узел #{node.id or '-'})")
             elif tee_info is not None:
                 self._header.setText(f"Тройник (узел #{node.id or '-'})")
             elif cross_info is not None:
@@ -936,10 +1121,48 @@ class PropertiesDock(QDockWidget):
             else:
                 self._header.setText(f"Узел сети ({node.node_type.value}) #{node.id or '-'}")
             self._set_duct_fields_visible(False)
-            self._set_node_fields_visible(True, show_flow=not is_sil and not is_box)
-            self._set_box_fields_visible(is_box, is_collector, is_unit, is_erv=is_erv)
+            show_flow = (not is_sil and not is_damper and not is_box) or is_umbrella
+            self._set_node_fields_visible(True, show_flow=show_flow)
+            self._set_box_fields_visible(is_box, is_collector or is_umbrella, is_unit, is_erv=is_erv)
             self._node_label_edit.setText(node.label)
             self._node_flow_spin.setValue(node.flow_m3h)
+            if elbow_info is not None:
+                ang_int, e_diam, e_len = elbow_info
+                self._elbow_angle_combo.blockSignals(True)
+                eidx = self._elbow_angle_combo.findData(ang_int)
+                if eidx >= 0:
+                    self._elbow_angle_combo.setCurrentIndex(eidx)
+                self._elbow_angle_combo.blockSignals(False)
+                ezeta = calc_elbow_zeta(float(ang_int), DEFAULT_ELBOW_RADIUS_RATIO)
+                self._fitting_info.setText(
+                    f"Обозначение: КО-У-{ang_int}-{e_diam}\n"
+                    f"Изготовитель: {CATALOG_MANUFACTURER}\n"
+                    f"Угол поворота: {ang_int}°\n"
+                    f"Диаметр: Ø{e_diam} мм\n"
+                    f"Длина L = {e_len} мм\n"
+                    f"Расчётный КМС (ζ): {ezeta:.2f}"
+                )
+                self._fitting_info.setVisible(True)
+                self._preview_widget.set_elbow(ang_int, e_diam, float(e_len))
+                self._preview_widget.setVisible(True)
+            if is_damper:
+                self._damper_angle_spin.blockSignals(True)
+                self._damper_manual_zeta_chk.blockSignals(True)
+                self._damper_zeta_spin.blockSignals(True)
+                self._damper_angle_spin.setValue(float(node.damper_angle_deg or 0.0))
+                has_manual = node.zeta_override is not None
+                self._damper_manual_zeta_chk.setChecked(has_manual)
+                self._damper_zeta_spin.setValue(
+                    float(node.zeta_override)
+                    if has_manual
+                    else calc_damper_zeta(float(node.damper_angle_deg or 0.0))
+                )
+                self._damper_angle_spin.blockSignals(False)
+                self._damper_manual_zeta_chk.blockSignals(False)
+                self._damper_zeta_spin.blockSignals(False)
+            self._set_elbow_damper_fields_visible(elbow_info is not None, is_damper)
+            if is_damper:
+                self._on_damper_ui_changed()
             if is_red:
                 try:
                     rtype = ReducerType(node.reducer_type)
@@ -998,6 +1221,9 @@ class PropertiesDock(QDockWidget):
             if is_collector:
                 z = node.zeta_override
                 self._collector_zeta_spin.setValue(DEFAULT_COLLECTOR_ZETA if z is None else float(z))
+            elif is_umbrella:
+                z = node.zeta_override
+                self._collector_zeta_spin.setValue(DEFAULT_UMBRELLA_ZETA if z is None else float(z))
             if is_unit:
                 loss = node.unit_loss_pa
                 self._unit_loss_spin.setValue(DEFAULT_UNIT_LOSS_PA if loss is None else float(loss))
@@ -1028,6 +1254,7 @@ class PropertiesDock(QDockWidget):
         else:
             self._header.setText("Ничего не выбрано")
             self._set_reducer_fields_visible(False)
+            self._set_elbow_damper_fields_visible(False, False)
             self._form_widget.setVisible(False)
             self._btn_apply.setVisible(False)
             self._sil_info.setVisible(False)
@@ -1117,8 +1344,25 @@ class PropertiesDock(QDockWidget):
             item = self._current_item
             node = item.node
             node.label = self._node_label_edit.text().strip()
-            if node.node_type != NodeType.SILENCER and not node.is_box:
+            if (node.node_type not in (NodeType.SILENCER, NodeType.DAMPER) and not node.is_box) or node.node_type == NodeType.UMBRELLA:
                 node.flow_m3h = self._node_flow_spin.value()
+            if node.node_type == NodeType.DAMPER:
+                node.damper_angle_deg = float(self._damper_angle_spin.value())
+                if self._damper_manual_zeta_chk.isChecked():
+                    node.zeta_override = float(self._damper_zeta_spin.value())
+                else:
+                    node.zeta_override = None
+            if node.node_type == NodeType.ELBOW:
+                sc = item.scene()
+                want_angle = self._elbow_angle_combo.currentData()
+                if want_angle is not None and sc is not None and hasattr(sc, "_drop_elbow"):
+                    cur_info = _analyze_elbow_node(node, sc.incident_ducts(node.id))
+                    if cur_info is not None and int(want_angle) != cur_info[0]:
+                        sc._drop_elbow(int(want_angle), QPointF(node.x_mm, node.y_mm))
+                        refreshed = sc._node_items.get(node.id) if node.id is not None else None
+                        if refreshed is not None:
+                            item = refreshed
+                            self._current_item = refreshed
             if node.node_type == NodeType.REDUCER:
                 rtype = self._red_type_combo.currentData()
                 if rtype is not None:
@@ -1136,7 +1380,7 @@ class PropertiesDock(QDockWidget):
                 )
                 node.width_mm = new_w
                 node.height_mm = new_h
-            if node.node_type == NodeType.COLLECTOR:
+            if node.node_type in (NodeType.COLLECTOR, NodeType.UMBRELLA):
                 node.zeta_override = float(self._collector_zeta_spin.value())
             if node.node_type in (NodeType.ERV, NodeType.SUPPLY_UNIT):
                 node.unit_loss_pa = float(self._unit_loss_spin.value())
@@ -1151,12 +1395,15 @@ class PropertiesDock(QDockWidget):
             item.refresh_label()
             if self._on_save_node:
                 self._on_save_node(node)
-            if node.node_type == NodeType.REDUCER:
+            if node.node_type in (NodeType.REDUCER, NodeType.DAMPER, NodeType.ELBOW):
                 sc = item.scene()
                 if sc is not None and hasattr(sc, "network_changed"):
                     sc.network_changed.emit()
-                self._red_info.setText(self._reducer_text(item))
-                self._refresh_reducer_preview()
+                if node.node_type == NodeType.REDUCER:
+                    self._red_info.setText(self._reducer_text(item))
+                    self._refresh_reducer_preview()
+                else:
+                    self.set_selected_item(item)
             if node.is_box:
                 sc = item.scene()
                 if sc is not None and hasattr(sc, "refresh_box_attachments"):

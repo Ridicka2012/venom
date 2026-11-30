@@ -34,12 +34,15 @@ def snap_to_grid(x_mm: float, y_mm: float, grid_step_mm: float) -> tuple[float, 
     )
 
 
+ALLOWED_TURN_ANGLES_DEG: tuple[float, ...] = (0.0, 15.0, 30.0, 45.0, 60.0, 90.0)
+
+
 def snap_ortho_angle(
     start_mm: tuple[float, float],
     target_mm: tuple[float, float],
-    step_deg: float = 45.0,
+    step_deg: float = 15.0,
 ) -> tuple[float, float]:
-    """Constrain segment (start_mm -> target_mm) to multiples of step_deg (default 45°: 0/45/90/135...).
+    """Constrain segment (start_mm -> target_mm) to multiples of step_deg (default 15°).
 
     Projects the cursor vector onto the nearest allowed directional ray.
     """
@@ -60,10 +63,52 @@ def snap_ortho_angle(
     )
 
 
+def snap_continuation_point(
+    prev_mm: tuple[float, float],
+    start_mm: tuple[float, float],
+    target_mm: tuple[float, float],
+    allowed_turns_deg: tuple[float, ...] = ALLOWED_TURN_ANGLES_DEG,
+) -> tuple[float, float]:
+    """Snap outgoing ray (start_mm -> target_mm) to allowed standard elbow turns
+    (0°, ±15°, ±30°, ±45°, ±60°, ±90°) relative to incoming segment (prev_mm -> start_mm).
+    """
+    in_dx = start_mm[0] - prev_mm[0]
+    in_dy = start_mm[1] - prev_mm[1]
+    if math.hypot(in_dx, in_dy) < 1e-6:
+        return snap_ortho_angle(start_mm, target_mm, step_deg=15.0)
+    dx = target_mm[0] - start_mm[0]
+    dy = target_mm[1] - start_mm[1]
+    length = math.hypot(dx, dy)
+    if length < 1e-6:
+        return target_mm
+    in_rad = math.atan2(in_dy, in_dx)
+    raw_rad = math.atan2(dy, dx)
+    candidates: list[float] = []
+    for t_deg in allowed_turns_deg:
+        t_rad = math.radians(t_deg)
+        candidates.append(in_rad + t_rad)
+        if t_deg > 0.0:
+            candidates.append(in_rad - t_rad)
+    best_rad = candidates[0]
+    best_diff = 1e9
+    for cand in candidates:
+        diff = abs(math.atan2(math.sin(raw_rad - cand), math.cos(raw_rad - cand)))
+        if diff < best_diff:
+            best_diff = diff
+            best_rad = cand
+    cos_a = math.cos(best_rad)
+    sin_a = math.sin(best_rad)
+    proj_len = max(length * 0.5, dx * cos_a + dy * sin_a)
+    return (
+        round(start_mm[0] + proj_len * cos_a, 2),
+        round(start_mm[1] + proj_len * sin_a, 2),
+    )
+
+
 def is_angle_multiple(
     p1_mm: tuple[float, float],
     p2_mm: tuple[float, float],
-    step_deg: float = 45.0,
+    step_deg: float = 15.0,
     tolerance_deg: float = 1.0,
 ) -> bool:
     """True, если направление p1 -> p2 кратно step_deg (с допуском)."""
@@ -299,3 +344,79 @@ def wavy_polyline(
     pts[0] = p0
     pts[-1] = p1
     return pts
+
+
+# ---------------------------------------------------------------------------
+# Дроссель-клапан (ГОСТ 21.602-2016): геометрический символ для экрана и экспорта
+# ---------------------------------------------------------------------------
+@dataclass(slots=True)
+class DamperSymbolGeometry:
+    """Условное графическое обозначение круглого дроссель-клапана на воздуховоде."""
+
+    half_length_mm: float
+    half_width_mm: float
+    body_corners: list[Point]
+    flange_lines: list[tuple[Point, Point]]
+    blade_line: tuple[Point, Point]
+    pivot_center: Point
+    pivot_radius_mm: float
+    handle_lines: list[tuple[Point, Point]]
+
+
+def damper_half_length_mm(diameter_mm: float, single_line: bool = False) -> float:
+    """Половина условной длины корпуса дроссель-клапана вдоль оси воздуховода (мм)."""
+    half_w = 80.0 if single_line else max(float(diameter_mm) / 2.0, 65.0)
+    return max(half_w * 0.72, 55.0)
+
+
+def damper_symbol_geometry(
+    center: Point,
+    axis_dir: Point,
+    diameter_mm: float,
+    angle_deg: float = 0.0,
+    single_line: bool = False,
+) -> DamperSymbolGeometry:
+    """Построить контур дроссель-клапана, фланцы, заслонку и ручку привода."""
+    cx, cy = center
+    norm = math.hypot(axis_dir[0], axis_dir[1])
+    ux, uy = (axis_dir[0] / norm, axis_dir[1] / norm) if norm > 1e-6 else (1.0, 0.0)
+    nx, ny = -uy, ux
+
+    hw = 80.0 if single_line else max(float(diameter_mm) / 2.0, 65.0)
+    hl = damper_half_length_mm(diameter_mm, single_line)
+
+    def P(sl: float, sw: float) -> Point:
+        return (cx + ux * sl + nx * sw, cy + uy * sl + ny * sw)
+
+    body_corners = [P(-hl, -hw), P(hl, -hw), P(hl, hw), P(-hl, hw)]
+    flange_ext = hw + 20.0
+    flange_lines = [
+        (P(-hl, -flange_ext), P(-hl, flange_ext)),
+        (P(hl, -flange_ext), P(hl, flange_ext)),
+    ]
+
+    # Заслонка: при 0° (открыт) — наклон ~22° к оси для читаемости значка ГОСТ,
+    # при 90° (закрыт) — строго поперёк потока (90°).
+    clamped = max(0.0, min(90.0, float(angle_deg)))
+    vis_rad = math.radians(22.0 + (clamped / 90.0) * 68.0)
+    bx = ux * math.cos(vis_rad) + nx * math.sin(vis_rad)
+    by = uy * math.cos(vis_rad) + ny * math.sin(vis_rad)
+    b_len = min(hw * 0.90, math.hypot(hl, hw) * 0.78)
+    blade_line = ((cx - bx * b_len, cy - by * b_len), (cx + bx * b_len, cy + by * b_len))
+
+    pivot_r = max(14.0, min(hw * 0.22, 24.0))
+    stem_base = P(0.0, -hw)
+    stem_tip = P(0.0, -(hw + 46.0))
+    t_bar = (P(-24.0, -(hw + 46.0)), P(24.0, -(hw + 46.0)))
+    handle_lines = [(stem_base, stem_tip), t_bar]
+
+    return DamperSymbolGeometry(
+        half_length_mm=hl,
+        half_width_mm=hw,
+        body_corners=body_corners,
+        flange_lines=flange_lines,
+        blade_line=blade_line,
+        pivot_center=center,
+        pivot_radius_mm=pivot_r,
+        handle_lines=handle_lines,
+    )

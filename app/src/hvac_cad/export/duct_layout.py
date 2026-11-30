@@ -38,7 +38,10 @@ from hvac_cad.gui.scene.fitting_geometry import (
     build_fitting_geometry,
 )
 from hvac_cad.gui.scene.geometry import (
+    DamperSymbolGeometry,
     ElbowGeometry,
+    damper_half_length_mm,
+    damper_symbol_geometry,
     elbow_bend_geometry,
     subtract_intervals,
     tee_opening,
@@ -166,10 +169,15 @@ def _rect_lines(x0: float, y0: float, x1: float, y1: float) -> list[tuple[Point,
 
 
 def _box_title_text(node: NetworkNode) -> str:
-    """Надпись над боксом: метка или название, у ПВУ ещё КПД рекуперации."""
+    """Надпись над боксом: метка или название, у ПВУ ещё КПД рекуперации, у зонта — размер и расход."""
     text = node.label or BOX_TITLES.get(node.node_type, "")
     if node.node_type == NodeType.ERV:
         text += f"  η={node.recovery_eff_pct:g} %"
+    elif node.node_type == NodeType.UMBRELLA:
+        w, h = box_size(node)
+        text += f" ({w:.0f}×{h:.0f})"
+        if node.flow_m3h > 0:
+            text += f"  {node.flow_m3h:.0f} м³/ч"
     return text
 
 
@@ -188,12 +196,29 @@ def build_box_layout(node: NetworkNode) -> BoxLayout | None:
     labels: list[BoxLabel] = []
 
     # Заголовок: у items.py привязан к левому верхнему углу бокса
-    labels.append(BoxLabel(_box_title_text(node), (x0, y0), "left", w * 0.60))
+    title_room = max(w * 1.4, 900.0) if node.node_type == NodeType.UMBRELLA else w * 0.60
+    labels.append(BoxLabel(_box_title_text(node), (x0, y0), "left", title_room))
 
     if node.node_type == NodeType.COLLECTOR:
         inset = min(w, h) * 0.08
         lines.extend(_rect_lines(x0 + inset, y0 + inset, x1 - inset, y1 - inset))
         return BoxLayout(node=node, rect=(x0, y0, x1, y1), lines=lines, labels=labels)
+
+    if node.node_type == NodeType.UMBRELLA:
+        r = max(40.0, min(w, h) * 0.14)
+        circles.append(((cx, cy), r))
+        for kx, ky in ((x0, y0), (x1, y0), (x1, y1), (x0, y1)):
+            dx, dy = kx - cx, ky - cy
+            dist = math.hypot(dx, dy)
+            if dist > r + 1.0:
+                lines.append(((kx, ky), (cx + dx / dist * r, cy + dy / dist * r)))
+        return BoxLayout(
+            node=node,
+            rect=(x0, y0, x1, y1),
+            lines=lines,
+            circles=circles,
+            labels=labels,
+        )
 
     row_y = cy + _heater_row_y(node, h)
     arrow_size = max(min(w, h) * 0.06, 30.0)
@@ -586,6 +611,10 @@ class _Builder:
             half = self.sil_geo.dims(node)[0] / 2.0
             res["trim"] = min(half, self._length(seg) * 0.9)
             return res
+        if node.node_type == NodeType.DAMPER:
+            half = damper_half_length_mm(diam, False)
+            res["trim"] = min(half, self._length(seg) * 0.4)
+            return res
         if node.node_type == NodeType.REDUCER:
             rg = self.reducer_geometry(node)
             if rg is not None:
@@ -740,7 +769,7 @@ class _Builder:
 
 def build_duct_layouts(
     project: ProjectData,
-    sil_geo: SilencerGeometry,
+    sil_geo: SilencerGeometry | None = None,
     min_diameter_mm: float = 0.0,
 ) -> list[DuctLayout]:
     """Геометрия всех участков проекта.
@@ -788,3 +817,33 @@ def build_fitting_geometries(
             if g is not None:
                 out[node.id] = g
     return out
+
+
+def build_damper_layout(
+    node: NetworkNode,
+    project: ProjectData,
+    single_line: bool = False,
+) -> DamperSymbolGeometry:
+    """Геометрия дроссель-клапана в мировых мм плана для PDF/PNG/DXF."""
+    nodes_by_id = {n.id: n for n in project.nodes if n.id is not None}
+    diam = 160.0
+    axis: Point | None = None
+    for s in project.segments:
+        if s.start_node_id == node.id or s.end_node_id == node.id:
+            diam = max(diam, float(s.diameter_mm))
+            if axis is None:
+                sn = nodes_by_id.get(s.start_node_id)
+                en = nodes_by_id.get(s.end_node_id)
+                if sn is not None and en is not None:
+                    p1, p2 = segment_end_points(sn, en, s.start_port, s.end_port)
+                    axis = unit_vector(p1, p2) if s.start_node_id == node.id else unit_vector(p2, p1)
+    if axis is None:
+        ang = math.radians(node.rotation_deg or 0.0)
+        axis = (math.cos(ang), math.sin(ang))
+    return damper_symbol_geometry(
+        (node.x_mm, node.y_mm),
+        axis,
+        diam,
+        node.damper_angle_deg,
+        single_line,
+    )

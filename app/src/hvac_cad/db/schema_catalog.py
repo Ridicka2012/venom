@@ -33,7 +33,9 @@ CREATE INDEX IF NOT EXISTS idx_duct_catalog_diameter
 
 CREATE TABLE IF NOT EXISTS fitting_catalog (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
-    kind TEXT NOT NULL CHECK (kind IN ('elbow_90', 'elbow_45', 'tee', 'reducer')),
+    kind TEXT NOT NULL CHECK (
+        kind IN ('elbow_90', 'elbow_60', 'elbow_45', 'elbow_30', 'elbow_15', 'tee', 'reducer')
+    ),
     name TEXT NOT NULL,
     diameter_mm INTEGER NOT NULL CHECK (diameter_mm > 0),
     diameter2_mm INTEGER CHECK (diameter2_mm IS NULL OR diameter2_mm > 0),
@@ -99,9 +101,49 @@ CREATE INDEX IF NOT EXISTS idx_silencer_catalog_diam_len
 """
 
 
+def _migrate_fitting_catalog_if_needed(conn: sqlite3.Connection) -> None:
+    """Upgrade existing fitting_catalog CHECK constraint to include 15°/30°/60° elbows."""
+    row = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'fitting_catalog'"
+    ).fetchone()
+    if row is None or "elbow_15" in str(row[0] or ""):
+        return
+    conn.executescript(
+        """
+        PRAGMA foreign_keys = OFF;
+        BEGIN;
+        CREATE TABLE fitting_catalog_new (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            kind TEXT NOT NULL CHECK (
+                kind IN ('elbow_90', 'elbow_60', 'elbow_45', 'elbow_30', 'elbow_15', 'tee', 'reducer')
+            ),
+            name TEXT NOT NULL,
+            diameter_mm INTEGER NOT NULL CHECK (diameter_mm > 0),
+            diameter2_mm INTEGER CHECK (diameter2_mm IS NULL OR diameter2_mm > 0),
+            angle_deg REAL NOT NULL DEFAULT 90.0,
+            radius_ratio REAL NOT NULL DEFAULT 1.0 CHECK (radius_ratio > 0),
+            default_zeta REAL NOT NULL CHECK (default_zeta >= 0),
+            manufacturer_id INTEGER REFERENCES manufacturers(id) ON DELETE SET NULL
+        );
+        INSERT INTO fitting_catalog_new
+            (id, kind, name, diameter_mm, diameter2_mm, angle_deg, radius_ratio, default_zeta, manufacturer_id)
+        SELECT
+            id, kind, name, diameter_mm, diameter2_mm, angle_deg, radius_ratio, default_zeta, manufacturer_id
+        FROM fitting_catalog;
+        DROP TABLE fitting_catalog;
+        ALTER TABLE fitting_catalog_new RENAME TO fitting_catalog;
+        CREATE INDEX IF NOT EXISTS idx_fitting_catalog_kind_diam
+            ON fitting_catalog (kind, diameter_mm);
+        COMMIT;
+        PRAGMA foreign_keys = ON;
+        """
+    )
+
+
 def init_catalog_schema(conn: sqlite3.Connection) -> None:
     """Create catalog tables and record schema version if missing."""
     conn.executescript(CATALOG_DDL)
+    _migrate_fitting_catalog_if_needed(conn)
     cur = conn.execute(
         "SELECT version FROM schema_version WHERE version = ?",
         (CATALOG_SCHEMA_VERSION,),

@@ -4,7 +4,12 @@ from __future__ import annotations
 import math
 from collections import deque
 
-from hvac_cad.calc.local_resistance import calc_elbow_zeta, calc_reducer_zeta, calc_tee_zeta
+from hvac_cad.calc.local_resistance import (
+    calc_damper_zeta,
+    calc_elbow_zeta,
+    calc_reducer_zeta,
+    calc_tee_zeta,
+)
 from hvac_cad.config import (
     AIR_DENSITY_KG_M3,
     AIR_KINEMATIC_VISCOSITY_M2_S,
@@ -16,6 +21,7 @@ from hvac_cad.domain.catalog_models import FittingCatalogItem, SilencerCatalogIt
 from hvac_cad.domain.enums import UNIT_NODE_TYPES, NodeType, SystemType, UnitPort
 from hvac_cad.domain.project_models import (
     DEFAULT_COLLECTOR_ZETA,
+    DEFAULT_UMBRELLA_ZETA,
     DuctSegment,
     NetworkNode,
     VentSystem,
@@ -188,9 +194,18 @@ def calculate_network_aerodynamics(
         root_node = fan_nodes[0]
     else:
         open_nodes = [n for n in sys_nodes.values() if n.node_type == NodeType.OPEN_END]
-        if not open_nodes:
-            raise ValueError(f"System '{system.code}' has no FAN or OPEN_END root node.")
-        root_node = open_nodes[0]
+        if open_nodes:
+            root_node = open_nodes[0]
+        else:
+            collectors = [n for n in sys_nodes.values() if n.node_type == NodeType.COLLECTOR]
+            if collectors:
+                root_node = collectors[0]
+            else:
+                non_term = [
+                    n for n in sys_nodes.values()
+                    if n.node_type not in (NodeType.TERMINAL, NodeType.UMBRELLA)
+                ]
+                root_node = non_term[0] if non_term else next(iter(sys_nodes.values()))
         warnings.append("В сети отсутствует узел вентилятора — расчёт выполнен от крайнего узла.")
 
     # Глушители, которых нет в справочнике
@@ -246,7 +261,7 @@ def calculate_network_aerodynamics(
         else:
             total_kids_flow = sum(subtree_flow[c_id] for c_id, _ in kids)
             # If an intermediate node also has a direct terminal flow, include it
-            if node.node_type == NodeType.TERMINAL:
+            if node.node_type in (NodeType.TERMINAL, NodeType.UMBRELLA):
                 total_kids_flow += max(0.0, node.flow_m3h)
             subtree_flow[nid] = total_kids_flow
         if nid in parent_seg:
@@ -356,12 +371,28 @@ def calculate_network_aerodynamics(
                 if node_v.silencer_catalog_id is not None:
                     sil = silencers_by_id.get(node_v.silencer_catalog_id)
                 zeta_sum += sil.default_zeta if sil is not None else DEFAULT_SILENCER_ZETA
+        elif node_v.node_type == NodeType.DAMPER:
+            if node_v.zeta_override is not None:
+                zeta_sum += node_v.zeta_override
+            else:
+                zeta_sum += calc_damper_zeta(node_v.damper_angle_deg)
+            if node_v.damper_angle_deg >= 80.0:
+                warnings.append(
+                    f"Дроссель-клапан '{node_v.label or v}' почти/полностью закрыт "
+                    f"({node_v.damper_angle_deg:.0f}°) — резкий рост потерь давления."
+                )
         elif node_v.node_type == NodeType.COLLECTOR:
             # Слияние потоков в коллекторе: КМС отнесён к скорости в трубе, ведущей в коллектор
             if node_v.zeta_override is not None:
                 zeta_sum += node_v.zeta_override
             else:
                 zeta_sum += DEFAULT_COLLECTOR_ZETA
+        elif node_v.node_type == NodeType.UMBRELLA:
+            zeta_sum += (
+                node_v.zeta_override
+                if node_v.zeta_override is not None
+                else DEFAULT_UMBRELLA_ZETA
+            )
         elif node_v.node_type == NodeType.TERMINAL:
             if node_v.zeta_override is not None:
                 zeta_sum += node_v.zeta_override

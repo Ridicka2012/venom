@@ -9,7 +9,10 @@ class DuctRenderMode(StrEnum):
     DOUBLE_LINE = "double_line"  # Двухлинейное отображение в масштабе
 class FittingKind(StrEnum):
     ELBOW_90 = "elbow_90"  # Отвод 90°
+    ELBOW_60 = "elbow_60"  # Отвод 60°
     ELBOW_45 = "elbow_45"  # Отвод 45°
+    ELBOW_30 = "elbow_30"  # Отвод 30°
+    ELBOW_15 = "elbow_15"  # Отвод 15°
     TEE = "tee"            # Тройник
     REDUCER = "reducer"    # Переход концентрический
 class TerminalKind(StrEnum):
@@ -36,7 +39,7 @@ class NodeType(StrEnum):
     UMBRELLA = "umbrella"          # Зонт вентиляционный (прямоугольный значок)
 # Узлы, которые рисуются прямоугольным боксом (трубы подходят к краю бокса)
 BOX_NODE_TYPES = frozenset(
-    {NodeType.COLLECTOR, NodeType.ERV, NodeType.SUPPLY_UNIT}
+    {NodeType.COLLECTOR, NodeType.ERV, NodeType.SUPPLY_UNIT, NodeType.UMBRELLA}
 )
 # Узлы-установки (с потерей давления и нагревателем)
 UNIT_NODE_TYPES = frozenset({NodeType.ERV, NodeType.SUPPLY_UNIT})

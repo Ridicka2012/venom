@@ -49,9 +49,10 @@ def calc_elbow_zeta(angle_deg: float = 90.0, radius_ratio: float = 1.0) -> float
     ]
     zeta_90 = _interpolate_piecewise(radius_ratio, zeta_90_curve)
 
-    # Angle correction factor A1 (Idelchik)
+    # Angle correction factor A1 (Idelchik Diagram 6-1)
     angle_curve = [
         (0.0, 0.0),
+        (15.0, 0.24),
         (30.0, 0.45),
         (45.0, 0.625),
         (60.0, 0.78),
@@ -61,6 +62,28 @@ def calc_elbow_zeta(angle_deg: float = 90.0, radius_ratio: float = 1.0) -> float
     ]
     k_angle = _interpolate_piecewise(angle, angle_curve)
     return round(zeta_90 * k_angle, 4)
+
+
+def calc_damper_zeta(angle_deg: float = 0.0) -> float:
+    """Calculate local resistance coefficient zeta for a round butterfly damper (РВК / ДКК).
+
+    angle_deg: 0° = fully open (blade parallel to duct axis), 90° = closed.
+    Based on Idelchik (Diagram 9-16, circular throttle valve in round pipe).
+    """
+    a = max(0.0, min(90.0, float(angle_deg)))
+    damper_curve = [
+        (0.0, 0.20),
+        (10.0, 0.52),
+        (20.0, 1.54),
+        (30.0, 4.50),
+        (40.0, 11.00),
+        (50.0, 29.00),
+        (60.0, 108.00),
+        (70.0, 530.00),
+        (80.0, 2000.00),
+        (90.0, 5000.00),
+    ]
+    return round(_interpolate_piecewise(a, damper_curve), 4)
 
 
 def calc_reducer_zeta(

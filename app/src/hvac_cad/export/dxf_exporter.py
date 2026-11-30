@@ -12,12 +12,14 @@ from hvac_cad.domain.enums import BOX_NODE_TYPES, DuctRenderMode, NodeType, Syst
 from hvac_cad.domain.project_models import ProjectData
 from hvac_cad.export.duct_layout import (
     build_box_layouts,
+    build_damper_layout,
     build_duct_layouts,
     build_fitting_geometries,
     build_reducer_geometries,
 )
 from hvac_cad.export.silencers import build_silencer_geometry
 from hvac_cad.gui.scene.box_geometry import box_rect, segment_end_points
+from hvac_cad.gui.scene.geometry import damper_half_length_mm
 from hvac_cad.gui.scene.reducer_geometry import reducer_callout_points, reducer_callout_text
 
 LABEL_HEIGHT_MM = 120.0
@@ -151,8 +153,12 @@ def export_project_to_dxf(
         gb = red_by_node.get(seg.end_node_id)
         if ga is not None:
             trim_a = min(ga.length_mm / 2.0, length * 0.9)
+        elif a_node.node_type == NodeType.DAMPER:
+            trim_a = min(damper_half_length_mm(seg.diameter_mm, True), length * 0.4)
         if gb is not None:
             trim_b = min(gb.length_mm / 2.0, length * 0.9)
+        elif b_node.node_type == NodeType.DAMPER:
+            trim_b = min(damper_half_length_mm(seg.diameter_mm, True), length * 0.4)
         if trim_a <= 0.0 and trim_b <= 0.0:
             return pts
         if trim_a + trim_b >= length - 1.0:
@@ -329,6 +335,33 @@ def export_project_to_dxf(
                 f"{node.label or 'Ш'}: %%c{diameter_mm:.0f}x{length_mm:.0f}",
                 height=LABEL_HEIGHT_MM,
                 dxfattribs={"layer": "VENT_ANNOT", "insert": (cx - length_mm / 2.0, top_y + 60.0)},
+            )
+            continue
+
+        if node.node_type == NodeType.DAMPER:
+            dg = build_damper_layout(node, project, single_line)
+            corners = [to_cad(px, py) for px, py in dg.body_corners]
+            msp.add_lwpolyline(corners, close=True, dxfattribs={"layer": "VENT_EQUIP"})
+            for (ax, ay), (bx, by) in dg.flange_lines + dg.handle_lines:
+                msp.add_line(to_cad(ax, ay), to_cad(bx, by), dxfattribs={"layer": "VENT_EQUIP"})
+            msp.add_line(
+                to_cad(*dg.blade_line[0]),
+                to_cad(*dg.blade_line[1]),
+                dxfattribs={"layer": "VENT_EQUIP"},
+            )
+            msp.add_circle(
+                to_cad(*dg.pivot_center),
+                radius=dg.pivot_radius_mm,
+                dxfattribs={"layer": "VENT_EQUIP"},
+            )
+            d_lbl = node.label or "ДК"
+            if node.damper_angle_deg > 0:
+                d_lbl = f"{d_lbl} ({node.damper_angle_deg:.0f} deg)"
+            top_y = max(p[1] for p in corners)
+            msp.add_text(
+                d_lbl,
+                height=LABEL_HEIGHT_MM,
+                dxfattribs={"layer": "VENT_ANNOT", "insert": (cx - dg.half_length_mm, top_y + 55.0)},
             )
             continue
 

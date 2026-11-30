@@ -24,7 +24,8 @@ DEFAULT_COLLECTOR_ZETA = 1.0          # КМС слияния потоков в 
 DEFAULT_UNIT_LOSS_PA = 150.0          # Потеря давления установки, Па
 DEFAULT_HEATER_LOSS_PA = 50.0         # Потеря давления нагревателя, Па
 DEFAULT_RECOVERY_EFF_PCT = 70.0       # КПД рекуперации, %
-DEFAULT_UMBRELLA_ZETA = 1.3           # КМС зонта (выход воздуха из сети)
+DEFAULT_UMBRELLA_ZETA = 1.3           # КМС зонта вытяжного
+DEFAULT_UMBRELLA_FLOW_M3H = 500.0     # Расход по умолчанию для вытяжного зонта 600×900, м³/ч
 _DEFAULT_BOX_SIZE_MM: dict[NodeType, tuple[float, float]] = {
     NodeType.COLLECTOR: (300.0, 700.0),
     NodeType.ERV: (1200.0, 800.0),
@@ -148,6 +149,8 @@ def apply_box_defaults(node: NetworkNode, with_heater: bool = False) -> None:
         node.recovery_eff_pct = DEFAULT_RECOVERY_EFF_PCT
     if node.node_type == NodeType.UMBRELLA:
         node.zeta_override = DEFAULT_UMBRELLA_ZETA
+        if node.flow_m3h <= 0.0:
+            node.flow_m3h = DEFAULT_UMBRELLA_FLOW_M3H
 @dataclass(slots=True)
 class DuctSegment:
     """Straight round duct segment between two NetworkNodes."""

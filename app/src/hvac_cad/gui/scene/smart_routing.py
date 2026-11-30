@@ -39,20 +39,24 @@ def detect_turn_angle_deg(
         return 0.0
     cos_a = max(-1.0, min(1.0, (v1x * v2x + v1y * v2y) / (n1 * n2)))
     return math.degrees(math.acos(cos_a))
+_ELBOW_KIND_BY_ANGLE: tuple[tuple[float, FittingKind], ...] = (
+    (15.0, FittingKind.ELBOW_15),
+    (30.0, FittingKind.ELBOW_30),
+    (45.0, FittingKind.ELBOW_45),
+    (60.0, FittingKind.ELBOW_60),
+    (90.0, FittingKind.ELBOW_90),
+)
+
+
 def resolve_elbow_fitting(
     turn_angle_deg: float,
     diameter_mm: int,
     catalog_repo: CatalogRepository | None,
 ) -> FittingCatalogItem | None:
-    """Find matching 90° or 45° elbow in catalog for the given turn angle and diameter."""
-    if catalog_repo is None or turn_angle_deg < 15.0:
+    """Find matching 15°/30°/45°/60°/90° elbow in catalog for the given turn angle and diameter."""
+    if catalog_repo is None or turn_angle_deg < 7.5:
         return None
-    if abs(turn_angle_deg - 90.0) <= 22.5:
-        kind = FittingKind.ELBOW_90
-    elif abs(turn_angle_deg - 45.0) <= 22.5:
-        kind = FittingKind.ELBOW_45
-    else:
-        kind = FittingKind.ELBOW_90
+    kind = min(_ELBOW_KIND_BY_ANGLE, key=lambda pair: abs(turn_angle_deg - pair[0]))[1]
     items = catalog_repo.list_fittings(kind=kind, diameter_mm=diameter_mm)
     return items[0] if items else None
 def resolve_reducer_fitting(
@@ -110,7 +114,7 @@ def plan_smart_extension(
             (start_node.x_mm, start_node.y_mm),
             target_xy_mm,
         )
-    is_turn = prev_node is not None and turn_angle >= 15.0
+    is_turn = prev_node is not None and turn_angle >= 10.0
     is_diam_change = prev_diameter_mm is not None and prev_diameter_mm != new_diameter_mm
     # Promote start_node if it was a plain OPEN_END
     if is_turn and start_node.node_type in (NodeType.OPEN_END, NodeType.ELBOW):

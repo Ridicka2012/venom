@@ -13,12 +13,14 @@ from reportlab.lib.utils import ImageReader
 from reportlab.pdfgen.canvas import Canvas
 
 from hvac_cad.config import EXHAUST_COLOR_HEX, SUPPLY_COLOR_HEX
+from hvac_cad.gui.scene.geometry import damper_half_length_mm
 from hvac_cad.db.catalog_repo import CatalogRepository
 from hvac_cad.domain.enums import BOX_NODE_TYPES, DuctRenderMode, NodeType, SystemType
 from hvac_cad.domain.project_models import NetworkNode, ProjectData, VentSystem
 from hvac_cad.export.duct_layout import (
     DuctLayout,
     build_box_layout,
+    build_damper_layout,
     build_duct_layouts,
     build_fitting_geometries,
     build_reducer_geometries,
@@ -232,7 +234,18 @@ def _single_line_points(
         pts = segment_end_points(sn, en, seg.start_port, seg.end_port)
     else:
         pts = sil_geo.trimmed_points(seg)
-    return _trim_for_reducers(seg, pts, red_by_node or {})
+    pts = _trim_for_reducers(seg, pts, red_by_node or {})
+    if pts is None:
+        return None
+    (ax, ay), (bx, by) = pts
+    ln = math.hypot(bx - ax, by - ay)
+    if ln > 1e-6:
+        ux, uy = (bx - ax) / ln, (by - ay) / ln
+        ta = min(damper_half_length_mm(seg.diameter_mm, True), ln * 0.4) if (sn and sn.node_type == NodeType.DAMPER) else 0.0
+        tb = min(damper_half_length_mm(seg.diameter_mm, True), ln * 0.4) if (en and en.node_type == NodeType.DAMPER) else 0.0
+        if ta + tb < ln - 1.0:
+            pts = ((ax + ux * ta, ay + uy * ta), (bx - ux * tb, by - uy * tb))
+    return pts
 
 
 def _reducer_polygon(g: ReducerGeometry, min_d_mm: float) -> list[tuple[float, float]]:
@@ -734,6 +747,38 @@ def _draw_plan_vector_pdf(
         if node.node_type == NodeType.SILENCER:
             _draw_silencer_pdf(c, node, sil_geo, tf, col, font_bold)
             continue
+        if node.node_type == NodeType.DAMPER:
+            dg = build_damper_layout(node, project, single_line)
+            poly_pts = [tf.to_sheet_mm(px, py) for px, py in dg.body_corners]
+            path = c.beginPath()
+            path.moveTo(poly_pts[0][0] * mm, poly_pts[0][1] * mm)
+            for px_s, py_s in poly_pts[1:]:
+                path.lineTo(px_s * mm, py_s * mm)
+            path.close()
+            c.setStrokeColor(col)
+            c.setLineWidth(0.35 * mm)
+            c.setFillColor(colors.white)
+            c.drawPath(path, stroke=1, fill=1)
+            for (ax, ay), (bx, by) in dg.flange_lines + dg.handle_lines:
+                sa = tf.to_sheet_mm(ax, ay)
+                sb = tf.to_sheet_mm(bx, by)
+                c.line(sa[0] * mm, sa[1] * mm, sb[0] * mm, sb[1] * mm)
+            c.setLineWidth(0.55 * mm)
+            ba = tf.to_sheet_mm(*dg.blade_line[0])
+            bb = tf.to_sheet_mm(*dg.blade_line[1])
+            c.line(ba[0] * mm, ba[1] * mm, bb[0] * mm, bb[1] * mm)
+            c.setLineWidth(0.30 * mm)
+            pcx, pcy = tf.to_sheet_mm(*dg.pivot_center)
+            pr_sheet = max(0.45, dg.pivot_radius_mm * tf.scale_mm_per_world_mm)
+            c.setFillColor(colors.white)
+            c.circle(pcx * mm, pcy * mm, pr_sheet * mm, stroke=1, fill=1)
+            d_lbl = node.label or "ДК"
+            if node.damper_angle_deg > 0:
+                d_lbl = f"{d_lbl}: {node.damper_angle_deg:.0f}°"
+            c.setFillColor(colors.black)
+            c.setFont(font_bold, 5.5)
+            c.drawString((pcx + 2.2) * mm, (pcy + 2.2) * mm, d_lbl)
+            continue
         nx, ny = tf.to_sheet_mm(node.x_mm, node.y_mm)
         c.setStrokeColor(col)
         c.setLineWidth(0.35 * mm)
@@ -1225,6 +1270,25 @@ def export_project_to_png(
         col_hex = _system_color_hex(systems_by_id.get(node.system_id))
         if node.node_type == NodeType.SILENCER:
             draw_silencer_png(node, col_hex)
+            continue
+        if node.node_type == NodeType.DAMPER:
+            dg = build_damper_layout(node, project, single_line)
+            pts_px = [to_px(px, py) for px, py in dg.body_corners]
+            draw.polygon(pts_px, fill="#FFFFFF", outline=col_hex, width=2)
+            for (ax, ay), (bx, by) in dg.flange_lines + dg.handle_lines:
+                draw.line([to_px(ax, ay), to_px(bx, by)], fill=col_hex, width=2)
+            draw.line([to_px(*dg.blade_line[0]), to_px(*dg.blade_line[1])], fill=col_hex, width=3)
+            pcx, pcy = to_px(*dg.pivot_center)
+            pr_px = max(2.5, dg.pivot_radius_mm * tf.scale_mm_per_world_mm * px_per_mm)
+            draw.ellipse([pcx - pr_px, pcy - pr_px, pcx + pr_px, pcy + pr_px], fill="#FFFFFF", outline=col_hex, width=2)
+            d_lbl = node.label or "ДК"
+            if node.damper_angle_deg > 0:
+                d_lbl = f"{d_lbl}: {node.damper_angle_deg:.0f}°"
+            tx = pcx + 2.2 * px_per_mm
+            ty = pcy - 4.5 * px_per_mm
+            bbox = draw.textbbox((tx, ty), d_lbl, font=font_bold)
+            draw.rectangle([bbox[0] - 2, bbox[1] - 1, bbox[2] + 2, bbox[3] + 1], fill=(255, 255, 255, 220))
+            draw.text((tx, ty), d_lbl, fill="#000000", font=font_bold)
             continue
         nx, ny = to_px(node.x_mm, node.y_mm)
         if node.node_type == NodeType.FAN:

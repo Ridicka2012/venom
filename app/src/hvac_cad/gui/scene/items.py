@@ -51,6 +51,8 @@ from hvac_cad.gui.scene.fitting_geometry import (
 )
 from hvac_cad.gui.scene.geometry import (
     ElbowGeometry,
+    damper_half_length_mm,
+    damper_symbol_geometry,
     elbow_bend_geometry,
     subtract_intervals,
     tee_opening,
@@ -336,10 +338,14 @@ class DuctGraphicsItem(QGraphicsItem):
             rg = sc.reducer_geometry(self.start_node)
             if rg is not None:
                 ta = min(rg.length_mm / 2.0, length * 0.45)
+        elif self.start_node.node_type == NodeType.DAMPER:
+            ta = min(damper_half_length_mm(self.segment.diameter_mm, True), length * 0.4)
         if self.end_node.node_type == NodeType.REDUCER:
             rg = sc.reducer_geometry(self.end_node)
             if rg is not None:
                 tb = min(rg.length_mm / 2.0, length * 0.45)
+        elif self.end_node.node_type == NodeType.DAMPER:
+            tb = min(damper_half_length_mm(self.segment.diameter_mm, True), length * 0.4)
         return (
             (a[0] + u[0] * ta, a[1] + u[1] * ta),
             (b[0] - u[0] * tb, b[1] - u[1] * tb),
@@ -383,6 +389,11 @@ class DuctGraphicsItem(QGraphicsItem):
             if hasattr(sc, "silencer_dims"):
                 half = sc.silencer_dims(node)[0] / 2.0
             res["trim"] = min(half, self.axis_length() * 0.9)
+            return res
+        if node.node_type == NodeType.DAMPER:
+            # В зоне дроссель-клапана трубу обрезаем до фланцев клапана.
+            half = damper_half_length_mm(diam, False)
+            res["trim"] = min(half, self.axis_length() * 0.4)
             return res
         if node.node_type == NodeType.REDUCER and hasattr(sc, "reducer_geometry"):
             # В зоне перехода трубу не рисуем: там стоит трапеция перехода.
@@ -730,6 +741,9 @@ class NodeGraphicsItem(QGraphicsItem):
     def _is_silencer(self) -> bool:
         return self.node.node_type == NodeType.SILENCER
 
+    def _is_damper(self) -> bool:
+        return self.node.node_type == NodeType.DAMPER
+
     def _is_box(self) -> bool:
         return self.node.node_type in BOX_NODE_TYPES
 
@@ -738,6 +752,20 @@ class NodeGraphicsItem(QGraphicsItem):
 
     def _is_fitting(self) -> bool:
         return self.node.node_type in (NodeType.JUNCTION, NodeType.CROSS)
+
+    def _damper_axis_and_diam(self) -> tuple[Point, float]:
+        """Единичный вектор оси и диаметр трубы под дроссель-клапаном."""
+        sc = self.scene()
+        diam = 160.0
+        if sc is not None and self.node.id is not None and hasattr(sc, "incident_ducts"):
+            ducts = sc.incident_ducts(self.node.id)
+            if ducts:
+                diam = max(float(it.segment.diameter_mm) for it in ducts)
+                d = ducts[0].dir_from_node(self.node.id)
+                if d is not None:
+                    return d, diam
+        ang = math.radians(self.node.rotation_deg or 0.0)
+        return (math.cos(ang), math.sin(ang)), diam
 
     def silencer_axis(self) -> Point:
         """Единичный вектор оси глушителя."""
@@ -990,6 +1018,9 @@ class NodeGraphicsItem(QGraphicsItem):
             return 160.0
         if self.node.node_type in (NodeType.REDUCER, NodeType.ELBOW):
             return 95.0
+        if self.node.node_type == NodeType.DAMPER:
+            _axis, diam = self._damper_axis_and_diam()
+            return max(diam / 2.0 + 75.0, 145.0)
         if self.node.node_type == NodeType.SILENCER:
             return max(self._sil_len, self._sil_width()) / 2.0
         return 70.0
@@ -1149,6 +1180,17 @@ class NodeGraphicsItem(QGraphicsItem):
             painter.setPen(thin)
             painter.drawRect(rect.adjusted(inset, inset, -inset, -inset))
             return
+        if nt == NodeType.UMBRELLA:
+            # Зонт вытяжной в плане: центральный круглый патрубок и 4 грани пирамиды из углов
+            r = max(40.0, min(w, h) * 0.14)
+            painter.setPen(thin)
+            for kx, ky in ((-w / 2.0, -h / 2.0), (w / 2.0, -h / 2.0), (w / 2.0, h / 2.0), (-w / 2.0, h / 2.0)):
+                dist = math.hypot(kx, ky)
+                if dist > r + 1.0:
+                    painter.drawLine(QPointF(kx, ky), QPointF(kx / dist * r, ky / dist * r))
+            painter.setBrush(QBrush(QColor("#FFFFFF")))
+            painter.drawEllipse(QPointF(0.0, 0.0), r, r)
+            return
         row_y = self._heater_row_y(h)
         arrow_size = max(min(w, h) * 0.06, 30.0)
         if nt == NodeType.ERV:
@@ -1185,11 +1227,52 @@ class NodeGraphicsItem(QGraphicsItem):
             amp = max(20.0, min(h * 0.05, 50.0))
             self._zigzag(painter, w * 0.16, w * 0.32, row_y, amp)
 
+    def _paint_damper(self, painter: QPainter, selected: bool) -> None:
+        axis, diam = self._damper_axis_and_diam()
+        single = self._is_single_line()
+        dg = damper_symbol_geometry((0.0, 0.0), axis, diam, self.node.damper_angle_deg, single)
+        poly = _qpoly(dg.body_corners)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QBrush(QColor("#FFFFFF")))
+        painter.drawPolygon(poly)
+        tint = QColor(self.color)
+        tint.setAlpha(95 if selected else 50)
+        painter.setBrush(QBrush(tint))
+        painter.drawPolygon(poly)
+
+        outline = QPen(QColor("#FF9900") if selected else self.color.darker(125))
+        outline.setWidthF(2.2 if selected else 1.6)
+        outline.setCosmetic(True)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.setPen(outline)
+        painter.drawPolygon(poly)
+        for p, q in dg.flange_lines:
+            painter.drawLine(QPointF(*p), QPointF(*q))
+        for p, q in dg.handle_lines:
+            painter.drawLine(QPointF(*p), QPointF(*q))
+
+        blade_pen = QPen(QColor("#FF9900") if selected else self.color.darker(160))
+        blade_pen.setWidthF(2.6 if selected else 2.2)
+        blade_pen.setCosmetic(True)
+        painter.setPen(blade_pen)
+        bp, bq = dg.blade_line
+        painter.drawLine(QPointF(*bp), QPointF(*bq))
+
+        painter.setPen(outline)
+        painter.setBrush(QBrush(QColor("#FFFFFF")))
+        pr = dg.pivot_radius_mm
+        painter.drawEllipse(QPointF(0.0, 0.0), pr, pr)
+
     def _box_title(self) -> str:
         node = self.node
         text = node.label or BOX_TITLES.get(node.node_type, "")
         if node.node_type == NodeType.ERV:
             text += f"  η={node.recovery_eff_pct:g} %"
+        elif node.node_type == NodeType.UMBRELLA:
+            w, h = box_size(node)
+            text += f" ({w:.0f}×{h:.0f})"
+            if node.flow_m3h > 0:
+                text += f"  {node.flow_m3h:.0f} м³/ч"
         return text
 
     def _place_box_labels(self) -> None:
@@ -1258,6 +1341,8 @@ class NodeGraphicsItem(QGraphicsItem):
             self._paint_reducer(painter, selected)
         elif nt == NodeType.SILENCER:
             self._paint_silencer(painter, selected)
+        elif nt == NodeType.DAMPER:
+            self._paint_damper(painter, selected)
         elif nt == NodeType.ELBOW:
             if self._has_two_ducts():
                 # Отвод нарисован дугой на самих трубах — точку не показываем.
@@ -1282,6 +1367,10 @@ class NodeGraphicsItem(QGraphicsItem):
         elif self._is_silencer():
             pts = self._silencer_corners()
             self._text.setPos(min(p[0] for p in pts), min(p[1] for p in pts) - 90.0)
+        elif self._is_damper():
+            _axis, diam = self._damper_axis_and_diam()
+            off = max(diam / 2.0, 65.0) + 55.0
+            self._text.setPos(14.0, -off)
         else:
             self._text.setPos(10, -16)
 
@@ -1300,11 +1389,15 @@ class NodeGraphicsItem(QGraphicsItem):
             parts.append("Вент.")
         elif self.node.node_type == NodeType.SILENCER:
             parts.append("Глушитель")
+        elif self.node.node_type == NodeType.DAMPER:
+            parts.append("ДК")
         # У перехода подпись — это сноска «Переход Ø/Ø» (см. _update_callout)
         if self.node.flow_m3h > 0 and self.node.node_type == NodeType.TERMINAL:
             parts.append(f"{self.node.flow_m3h:.0f} м³/ч")
         if self.node.node_type == NodeType.SILENCER:
             parts.append(f"ø{self._sil_diam:.0f}×{self._sil_len:.0f}")
+        elif self.node.node_type == NodeType.DAMPER and self.node.damper_angle_deg > 0.0:
+            parts.append(f"{self.node.damper_angle_deg:.0f}°")
         self._text.setText(": ".join(parts) if parts else "")
         self._place_label()
         if self._is_reducer():

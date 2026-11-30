@@ -20,8 +20,9 @@ from hvac_cad.domain.arktos_data import (
     tee_dimensions_mm,
 )
 from hvac_cad.domain.duct_kinds import is_flexible_segment
-from hvac_cad.domain.enums import NodeType, UNIT_NODE_TYPES, HeaterType
+from hvac_cad.domain.enums import HeaterType, NodeType, UNIT_NODE_TYPES
 from hvac_cad.domain.project_models import ProjectData
+from hvac_cad.gui.scene.box_geometry import box_size, segment_end_points
 
 _NONSTANDARD = " (нестандартный)"
 
@@ -276,8 +277,18 @@ def build_equipment_specification(
             diam = max((int(s.diameter_mm) for s, _o in inc), default=160)
             angle = 90
             if len(inc) >= 2:
-                v1 = _unit_vector(node.x_mm, node.y_mm, inc[0][1].x_mm, inc[0][1].y_mm)
-                v2 = _unit_vector(node.x_mm, node.y_mm, inc[1][1].x_mm, inc[1][1].y_mm)
+                s0, o0 = inc[0]
+                s1, o1 = inc[1]
+                p0a, p0b = segment_end_points(
+                    nodes_by_id[s0.start_node_id], nodes_by_id[s0.end_node_id], s0.start_port, s0.end_port
+                )
+                p1a, p1b = segment_end_points(
+                    nodes_by_id[s1.start_node_id], nodes_by_id[s1.end_node_id], s1.start_port, s1.end_port
+                )
+                far0 = p0b if s0.start_node_id == node.id else p0a
+                far1 = p1b if s1.start_node_id == node.id else p1a
+                v1 = _unit_vector(node.x_mm, node.y_mm, far0[0], far0[1])
+                v2 = _unit_vector(node.x_mm, node.y_mm, far1[0], far1[1])
                 if v1 is not None and v2 is not None:
                     dot = max(-1.0, min(1.0, v1[0] * v2[0] + v1[1] * v2[1]))
                     between = math.degrees(math.acos(dot))
@@ -303,6 +314,18 @@ def build_equipment_specification(
                 key = (2, big, small, name, code, CATALOG_MANUFACTURER)
             else:
                 key = (2, 0, 0, "Переход (диаметры не заданы)", "По сети", CATALOG_MANUFACTURER)
+            fit_counts[key] += 1
+
+        elif node.node_type == NodeType.DAMPER:
+            diam = max((int(s.diameter_mm) for s, _o in inc), default=160)
+            key = (
+                5,
+                diam,
+                0,
+                f"Дроссель-клапан круглый Ø{diam}",
+                f"РВК-{diam}",
+                CATALOG_MANUFACTURER,
+            )
             fit_counts[key] += 1
 
         elif node.node_type in (NodeType.JUNCTION, NodeType.CROSS) and len(inc) >= 3:
@@ -366,18 +389,31 @@ def build_equipment_specification(
         )
         pos_idx += 1
 
-    # 6. Ventilation units and collectors
+    # 6. Ventilation units, collectors, and exhaust umbrellas
     box_counts: dict[tuple[str, str, str], int] = defaultdict(int)
     for node in project.nodes:
-        if node.node_type not in UNIT_NODE_TYPES and node.node_type != NodeType.COLLECTOR:
+        if node.node_type not in UNIT_NODE_TYPES and node.node_type not in (
+            NodeType.COLLECTOR,
+            NodeType.UMBRELLA,
+        ):
             continue
-        w = int(node.width_mm or 0)
-        h = int(node.height_mm or 0)
+        bw, bh = box_size(node)
+        w = int(round(bw))
+        h = int(round(bh))
         if node.node_type == NodeType.COLLECTOR:
             key = (
                 f"Коллектор вентиляционный {w}×{h} мм",
                 "По расчёту",
                 "-",
+            )
+        elif node.node_type == NodeType.UMBRELLA:
+            inc = incident.get(node.id, []) if node.id is not None else []
+            conn_d = max((int(s.diameter_mm) for s, _o in inc), default=0)
+            model = f"ЗВ-{w}×{h}-Ø{conn_d}" if conn_d > 0 else f"ЗВ-{w}×{h}"
+            key = (
+                f"Зонт вытяжной {w}×{h} мм",
+                model,
+                "По проекту",
             )
         elif node.node_type == NodeType.ERV:
             eta = float(node.recovery_eff_pct or 0.0)

@@ -61,7 +61,9 @@ from hvac_cad.gui.scene.box_geometry import (
 )
 from hvac_cad.gui.scene.geometry import (
     calc_segment_length_mm,
+    damper_half_length_mm,
     is_angle_multiple,
+    snap_continuation_point,
     snap_ortho_angle,
     snap_to_grid,
 )
@@ -76,6 +78,7 @@ from hvac_cad.gui.scene.smart_routing import (
     detect_turn_angle_deg,
     plan_smart_extension,
     project_point_onto_segment,
+    resolve_elbow_fitting,
     resolve_reducer_fitting,
 )
 HVAC_MIME_TYPE = "application/x-hvac-catalog-item"
@@ -243,7 +246,7 @@ class PlanScene(QGraphicsScene):
         while queue:
             nid = queue.popleft()
             nit = self._node_items.get(nid)
-            if nit is not None and nit.node.node_type == NodeType.TERMINAL:
+            if nit is not None and nit.node.node_type in (NodeType.TERMINAL, NodeType.UMBRELLA):
                 has_terminal = True
             for it in index.get(nid, []):
                 seg = it.segment
@@ -609,12 +612,21 @@ class PlanScene(QGraphicsScene):
                 (far_self.x_mm, far_self.y_mm),
             )
             trim = 0.0
-            if angle >= 15.0:
+            if angle >= 10.0:
                 trim = float(elbow_length_mm(angle, od))
                 if angle < 170.0:
                     radius = max(od * DEFAULT_ELBOW_RADIUS_RATIO, 60.0)
                     trim = max(trim, radius * math.tan(math.radians(angle / 2.0)))
             offset = trim + rlen / 2.0 + REDUCER_GAP_MM
+            plan["kind"] = "insert"
+            plan["offset"] = offset
+            plan["occupy"] = offset + rlen / 2.0
+            return plan
+        if node.node_type == NodeType.DAMPER:
+            if od == new_d:
+                return plan
+            rlen = float(reducer_length_mm(od, new_d)[0])
+            offset = damper_half_length_mm(od) + rlen / 2.0 + REDUCER_GAP_MM
             plan["kind"] = "insert"
             plan["offset"] = offset
             plan["occupy"] = offset + rlen / 2.0
@@ -858,12 +870,16 @@ class PlanScene(QGraphicsScene):
                 best_dist = dist
         return best
     def _split_blocked(self, d_item: DuctGraphicsItem, proj: tuple[float, float]) -> bool:
-        """Нельзя резать трубу в точке proj: рядом глушитель, переход или бокс."""
+        """Нельзя резать трубу в точке proj: рядом глушитель, дроссель, переход или бокс."""
         a, b = d_item.end_points()
         for end_node, end_pt in ((d_item.start_node, a), (d_item.end_node, b)):
             if end_node.node_type == NodeType.SILENCER:
                 half = self.silencer_dims(end_node)[0] / 2.0
                 if math.hypot(proj[0] - end_node.x_mm, proj[1] - end_node.y_mm) < half + 150.0:
+                    return True
+            elif end_node.node_type == NodeType.DAMPER:
+                half = damper_half_length_mm(d_item.segment.diameter_mm)
+                if math.hypot(proj[0] - end_node.x_mm, proj[1] - end_node.y_mm) < half + 120.0:
                     return True
             elif end_node.node_type == NodeType.REDUCER:
                 rgeo = self.reducer_geometry(end_node)
@@ -1273,6 +1289,8 @@ class PlanScene(QGraphicsScene):
         """Свободная длина трубы, которую нужно оставить у конца участка рядом с узлом."""
         if node.node_type == NodeType.SILENCER:
             return self.silencer_dims(node)[0] / 2.0 + 100.0
+        if node.node_type == NodeType.DAMPER:
+            return damper_half_length_mm(diameter_mm) + 80.0
         if node.node_type in BOX_NODE_TYPES:
             return 100.0  # труба уже кончается на краю бокса
         if node.node_type in (NodeType.FAN, NodeType.TERMINAL, NodeType.OPEN_END):
@@ -1282,6 +1300,308 @@ class PlanScene(QGraphicsScene):
             if geo is not None:
                 return geo.length_mm / 2.0 + 100.0
         return diameter_mm + 60.0  # колено, тройник, переход без геометрии
+
+    # ------------------------------------------------------------------ дроссель-клапаны и отводы из библиотеки
+    def _drop_damper(self, pos: QPointF) -> bool:
+        """Вставить круглый дроссель-клапан на прямой участок воздуховода под курсором."""
+        px, py = pos.x(), pos.y()
+        d_item = self._duct_under_point(px, py)
+        if d_item is None:
+            self.status_hint.emit("Дроссель-клапан нужно перетащить прямо на воздуховод.")
+            return False
+        old = d_item.segment
+        sys_obj = self._systems_by_id.get(old.system_id)
+        if sys_obj is None or sys_obj.id is None:
+            return False
+        (ax, ay), (bx, by) = d_item.end_points()
+        length = math.hypot(bx - ax, by - ay)
+        if length < 1.0:
+            return False
+        ux, uy = (bx - ax) / length, (by - ay) / length
+        diam = float(old.diameter_mm)
+        half = damper_half_length_mm(diam)
+        s_min = self._end_margin_mm(d_item.start_node, diam) + half
+        s_max = length - self._end_margin_mm(d_item.end_node, diam) - half
+        if s_max < s_min:
+            need = 2.0 * half + self._end_margin_mm(d_item.start_node, diam) + self._end_margin_mm(d_item.end_node, diam)
+            self.status_hint.emit(
+                f"Участок слишком короткий для дроссель-клапана: нужно не менее {need:.0f} мм, а есть {length:.0f} мм."
+            )
+            return False
+        s_c = (px - ax) * ux + (py - ay) * uy
+        s_c = round(s_c / 10.0) * 10.0
+        s_c = max(s_min, min(s_max, s_c))
+        cx = round(ax + ux * s_c, 2)
+        cy = round(ay + uy * s_c, 2)
+        if self._split_blocked(d_item, (cx, cy)):
+            self.status_hint.emit(
+                "Здесь нельзя поставить дроссель-клапан: рядом глушитель, переход или другое оборудование."
+            )
+            return False
+        color = sys_obj.color_hex
+        count = sum(1 for it in self._node_items.values() if it.node.node_type == NodeType.DAMPER) + 1
+        node = NetworkNode(
+            system_id=old.system_id,
+            node_type=NodeType.DAMPER,
+            x_mm=cx,
+            y_mm=cy,
+            rotation_deg=round(math.degrees(math.atan2(uy, ux)), 1),
+            damper_angle_deg=0.0,
+            label=f"ДК{count}",
+        )
+        if self.on_create_node:
+            self.on_create_node(node)
+        self._add_node_item(node, color)
+        self._split_duct_at_node(d_item, node, (cx, cy), color)
+        self.network_changed.emit()
+        self.status_hint.emit(
+            f"Установлен дроссель-клапан РВК-{old.diameter_mm} ({node.label}). "
+            "Угол поворота заслонки настраивается в «Свойствах элемента»."
+        )
+        return True
+
+    def _rotate_nodes_around(
+        self,
+        nodes: list[NetworkNode],
+        pivot: tuple[float, float],
+        delta_rad: float,
+    ) -> None:
+        """Повернуть поддерево узлов вокруг точки pivot на угол delta_rad (рад) и обновить графику."""
+        cos_a = math.cos(delta_rad)
+        sin_a = math.sin(delta_rad)
+        px, py = pivot
+        for it in self._duct_items.values():
+            it.prepareGeometryChange()
+        ids: set[int] = set()
+        for n in nodes:
+            dx = n.x_mm - px
+            dy = n.y_mm - py
+            n.x_mm = round(px + dx * cos_a - dy * sin_a, 2)
+            n.y_mm = round(py + dx * sin_a + dy * cos_a, 2)
+            if n.id is not None:
+                ids.add(n.id)
+            if self.on_update_node:
+                self.on_update_node(n)
+            self._rebuild_node_item(n)
+        self.topology_version += 1
+        for d in self._duct_items.values():
+            if d.segment.start_node_id in ids or d.segment.end_node_id in ids:
+                new_len = round(max(self._seg_length_mm(d.segment, d.start_node, d.end_node), 10.0), 1)
+                if abs(new_len - d.segment.length_mm) > 0.05:
+                    d.segment.length_mm = new_len
+                    if self.on_create_segment:
+                        self.on_create_segment(d.segment)
+                d.update_geometry()
+
+    def _drop_elbow_on_free_end(self, end_node: NetworkNode, angle_deg: int, px: float, py: float) -> bool:
+        """Превратить свободный конец трубы OPEN_END в отвод angle_deg° с выпускным патрубком."""
+        ducts = self.incident_ducts(end_node.id)
+        if len(ducts) != 1:
+            return False
+        d_item = ducts[0]
+        old = d_item.segment
+        sys_obj = self._systems_by_id.get(old.system_id)
+        if sys_obj is None or sys_obj.id is None:
+            return False
+        a, b = d_item.end_points()
+        prev_pt = a if d_item.end_node.id == end_node.id else b
+        end_pt = (end_node.x_mm, end_node.y_mm)
+        seg_len = math.hypot(end_pt[0] - prev_pt[0], end_pt[1] - prev_pt[1])
+        if seg_len < 1.0:
+            return False
+        ux, uy = (end_pt[0] - prev_pt[0]) / seg_len, (end_pt[1] - prev_pt[1]) / seg_len
+        nx, ny = -uy, ux
+        off = (px - end_pt[0]) * nx + (py - end_pt[1]) * ny
+        sign = (1.0 if off >= 0.0 else -1.0) if abs(off) > 5.0 else 1.0
+        rot_rad = math.radians(sign * float(angle_deg))
+        vx = ux * math.cos(rot_rad) - uy * math.sin(rot_rad)
+        vy = ux * math.sin(rot_rad) + uy * math.cos(rot_rad)
+        diam = int(old.diameter_mm)
+        stub_len = max(400.0, math.ceil((elbow_length_mm(angle_deg, diam) + 250.0) / 50.0) * 50.0)
+        fit = resolve_elbow_fitting(float(angle_deg), diam, self.catalog_repo)
+        end_node.node_type = NodeType.ELBOW
+        end_node.fitting_catalog_id = fit.id if fit else None
+        self._save_node(end_node)
+        self._rebuild_node_item(end_node)
+
+        ex = round(end_pt[0] + vx * stub_len, 2)
+        ey = round(end_pt[1] + vy * stub_len, 2)
+        new_end = NetworkNode(
+            system_id=sys_obj.id,
+            node_type=NodeType.OPEN_END,
+            x_mm=ex,
+            y_mm=ey,
+        )
+        if self.on_create_node:
+            self.on_create_node(new_end)
+        self._add_node_item(new_end, sys_obj.color_hex)
+        stub_seg = DuctSegment(
+            system_id=sys_obj.id,
+            start_node_id=end_node.id or 0,
+            end_node_id=new_end.id or 0,
+            duct_catalog_id=old.duct_catalog_id,
+            diameter_mm=diam,
+            length_mm=stub_len,
+            roughness_mm=old.roughness_mm,
+        )
+        if self.on_create_segment:
+            self.on_create_segment(stub_seg)
+        self._add_duct_item(stub_seg, end_node, new_end, sys_obj.color_hex)
+        self.network_changed.emit()
+        self.status_hint.emit(
+            f"Добавлен отвод {angle_deg}° Ø{diam} (КО-У-{angle_deg}-{diam}), выпуск {stub_len:.0f} мм."
+        )
+        return True
+
+    def _drop_elbow(self, angle_deg: int, pos: QPointF) -> bool:
+        """Поставить отвод 15°/30°/45°/60°/90° на конец трубы, на существующий отвод или на участок."""
+        px, py = pos.x(), pos.y()
+        # 1. Свободный конец трубы рядом с курсором
+        best_open: NetworkNode | None = None
+        best_open_d = 350.0
+        for it in self._node_items.values():
+            n = it.node
+            if n.node_type == NodeType.OPEN_END and len(self.incident_ducts(n.id)) == 1:
+                dist = math.hypot(n.x_mm - px, n.y_mm - py)
+                if dist <= best_open_d:
+                    best_open_d = dist
+                    best_open = n
+        if best_open is not None:
+            return self._drop_elbow_on_free_end(best_open, angle_deg, px, py)
+
+        # 2. Существующий отвод рядом с курсором — меняем угол поворота
+        for it in list(self._node_items.values()):
+            n = it.node
+            if n.node_type != NodeType.ELBOW or math.hypot(n.x_mm - px, n.y_mm - py) > 250.0:
+                continue
+            ducts = self.incident_ducts(n.id)
+            if len(ducts) != 2:
+                continue
+            d0, d1 = ducts
+            # Подвижная сторона (не упирающаяся в бокс/вентилятор, если возможно)
+            f0, f1 = self._far_node(d0, n), self._far_node(d1, n)
+            c1 = self._far_component(n, d0, f1) if f1.node_type not in BOX_NODE_TYPES else None
+            c0 = self._far_component(n, d1, f0) if f0.node_type not in BOX_NODE_TYPES else None
+            if c1 is not None and (c0 is None or f0.node_type == NodeType.FAN):
+                fixed_d, mov_far, comp = d0, f1, c1
+            elif c0 is not None:
+                fixed_d, mov_far, comp = d1, f0, c0
+            else:
+                continue
+            a_f, b_f = fixed_d.end_points()
+            prev_pt = a_f if fixed_d.end_node.id == n.id else b_f
+            in_rad = math.atan2(n.y_mm - prev_pt[1], n.x_mm - prev_pt[0])
+            cur_out_rad = math.atan2(mov_far.y_mm - n.y_mm, mov_far.x_mm - n.x_mm)
+            cur_turn = math.atan2(math.sin(cur_out_rad - in_rad), math.cos(cur_out_rad - in_rad))
+            sign = 1.0 if cur_turn >= 0.0 else -1.0
+            want_out_rad = in_rad + sign * math.radians(float(angle_deg))
+            delta_rad = want_out_rad - cur_out_rad
+            diam = max(int(d0.segment.diameter_mm), int(d1.segment.diameter_mm))
+            fit = resolve_elbow_fitting(float(angle_deg), diam, self.catalog_repo)
+            n.fitting_catalog_id = fit.id if fit else None
+            self._save_node(n)
+            self._rotate_nodes_around(comp, (n.x_mm, n.y_mm), delta_rad)
+            self.network_changed.emit()
+            self.status_hint.emit(f"Угол отвода изменён на {angle_deg}° (КО-У-{angle_deg}-{diam}).")
+            return True
+
+        # 3. Прямой участок трубы под курсором — режем трубу и поворачиваем свободную часть трассы
+        d_item = self._duct_under_point(px, py)
+        if d_item is None:
+            self.status_hint.emit(
+                f"Отвод {angle_deg}° перетащите на свободный конец воздуховода или на прямой участок трубы."
+            )
+            return False
+        for cand_end in (d_item.start_node, d_item.end_node):
+            if (
+                cand_end.node_type == NodeType.OPEN_END
+                and len(self.incident_ducts(cand_end.id)) == 1
+                and math.hypot(cand_end.x_mm - px, cand_end.y_mm - py) <= 300.0
+            ):
+                return self._drop_elbow_on_free_end(cand_end, angle_deg, px, py)
+
+        old = d_item.segment
+        sys_obj = self._systems_by_id.get(old.system_id)
+        if sys_obj is None or sys_obj.id is None:
+            return False
+        (ax, ay), (bx, by) = d_item.end_points()
+        length = math.hypot(bx - ax, by - ay)
+        if length < 1.0:
+            return False
+        ux, uy = (bx - ax) / length, (by - ay) / length
+        diam = int(old.diameter_mm)
+        trim_need = float(elbow_length_mm(angle_deg, diam)) + 80.0
+        s_min = max(self._end_margin_mm(d_item.start_node, float(diam)), trim_need)
+        s_max = length - max(self._end_margin_mm(d_item.end_node, float(diam)), trim_need)
+        if s_max < s_min:
+            self.status_hint.emit(
+                f"Участок слишком короткий для врезки отвода {angle_deg}°: перетащите отвод на конец трубы."
+            )
+            return False
+        s_c = round(((px - ax) * ux + (py - ay) * uy) / 10.0) * 10.0
+        s_c = max(s_min, min(s_max, s_c))
+        cx = round(ax + ux * s_c, 2)
+        cy = round(ay + uy * s_c, 2)
+        if self._split_blocked(d_item, (cx, cy)):
+            self.status_hint.emit("Здесь нельзя поставить отвод: рядом другое оборудование или переход.")
+            return False
+
+        # Определяем, какой конец участка можно повернуть (не закреплён на боксе/петле)
+        n_start, n_end = d_item.start_node, d_item.end_node
+        end_ok = n_end.node_type not in BOX_NODE_TYPES and n_end.node_type != NodeType.FAN
+        start_ok = n_start.node_type not in BOX_NODE_TYPES and n_start.node_type != NodeType.FAN
+        if not end_ok and not start_ok:
+            self.status_hint.emit(
+                "Оба конца участка закреплены на оборудовании/вентиляторе: перетащите отвод на свободный конец трассы."
+            )
+            return False
+
+        fit = resolve_elbow_fitting(float(angle_deg), diam, self.catalog_repo)
+        elbow = NetworkNode(
+            system_id=old.system_id,
+            node_type=NodeType.ELBOW,
+            x_mm=cx,
+            y_mm=cy,
+            fitting_catalog_id=fit.id if fit else None,
+        )
+        if self.on_create_node:
+            self.on_create_node(elbow)
+        self._add_node_item(elbow, sys_obj.color_hex)
+        item_a, item_b = self._split_duct_at_node(d_item, elbow, (cx, cy), sys_obj.color_hex)
+        if item_a is None or item_b is None:
+            return False
+
+        prefer_b = self.flow_sign(old) >= 0
+        candidates = [(item_a, item_b, n_end), (item_b, item_a, n_start)] if prefer_b else [(item_b, item_a, n_start), (item_a, item_b, n_end)]
+        comp = None
+        fixed_item = item_a
+        for fix_it, _mov_it, mov_node in candidates:
+            if mov_node.node_type in BOX_NODE_TYPES or mov_node.node_type == NodeType.FAN:
+                continue
+            c = self._far_component(elbow, fix_it, mov_node)
+            if c is not None:
+                comp = c
+                fixed_item = fix_it
+                break
+        if comp is None:
+            nit = self._node_items.get(elbow.id) if elbow.id is not None else None
+            if nit is not None:
+                self._remove_silencer_merge(nit)
+            self.status_hint.emit("Не удалось повернуть участок (замкнутый контур или оборудование).")
+            return False
+
+        fa, fb = fixed_item.end_points()
+        prev_pt = fa if fixed_item.end_node.id == elbow.id else fb
+        in_ux, in_uy = cx - prev_pt[0], cy - prev_pt[1]
+        in_len = math.hypot(in_ux, in_uy)
+        in_ux, in_uy = (in_ux / in_len, in_uy / in_len) if in_len > 1e-6 else (ux, uy)
+        nx, ny = -in_uy, in_ux
+        off = (px - cx) * nx + (py - cy) * ny
+        sign = (1.0 if off >= 0.0 else -1.0) if abs(off) > 5.0 else 1.0
+        self._rotate_nodes_around(comp, (cx, cy), math.radians(sign * float(angle_deg)))
+        self.network_changed.emit()
+        self.status_hint.emit(f"Вставлен отвод {angle_deg}° Ø{diam} (КО-У-{angle_deg}-{diam}).")
+        return True
     def _seg_length_mm(self, seg: DuctSegment, start_node: NetworkNode, end_node: NetworkNode) -> float:
         """Длина трубы между фактическими концами (у бокса — по его краю)."""
         a, b = segment_end_points(start_node, end_node, seg.start_port, seg.end_port)
@@ -1465,9 +1785,10 @@ class PlanScene(QGraphicsScene):
         return False
     def _box_system_error(self, box: NetworkNode, sys_obj: VentSystem, port: UnitPort | None) -> str:
         """Пустая строка — подключать можно; иначе понятное объяснение, почему нельзя."""
-        if box.node_type == NodeType.COLLECTOR:
+        if box.node_type in (NodeType.COLLECTOR, NodeType.UMBRELLA):
             if box.system_id != sys_obj.id:
-                return "Этот коллектор принадлежит другой системе. Переключите инструмент (Приток/Вытяжка)."
+                title = "зонт" if box.node_type == NodeType.UMBRELLA else "коллектор"
+                return f"Этот {title} принадлежит другой системе. Переключите инструмент (Приток/Вытяжка)."
             return ""
         if port is None:
             return "Не удалось определить патрубок."
@@ -1492,18 +1813,19 @@ class PlanScene(QGraphicsScene):
         if err:
             return _Target(x, y, error=err)
         if start is None:  # трасса начинается у бокса
-            if box.node_type == NodeType.COLLECTOR:
+            if box.node_type in (NodeType.COLLECTOR, NodeType.UMBRELLA):
                 return _Target(box.x_mm, box.y_mm, box, None, True)
             pt, _n = box_ports(box)[port]  # type: ignore[index]
             return _Target(pt[0], pt[1], box, port, True)
         # трасса заканчивается у бокса
         s_xy = (start.x_mm, start.y_mm)
-        if box.node_type == NodeType.COLLECTOR:
+        if box.node_type in (NodeType.COLLECTOR, NodeType.UMBRELLA):
             att = collector_attach(box, s_xy)
             if att is None:
+                title = "зонту" if box.node_type == NodeType.UMBRELLA else "коллектору"
                 return _Target(
                     x, y,
-                    error="К коллектору труба подходит прямо к стороне: поставьте точку трассы напротив нужной стороны.",
+                    error=f"К {title} труба подходит прямо к стороне: поставьте точку трассы напротив нужной стороны.",
                 )
             return _Target(att[0][0], att[0][1], box, None, True)
         (px, py), (nx, ny) = box_ports(box)[port]  # type: ignore[index]
@@ -1512,7 +1834,7 @@ class PlanScene(QGraphicsScene):
         if not is_angle_multiple(s_xy, (px, py)):
             return _Target(
                 x, y,
-                error="К патрубку труба подходит под углом 0°, 45° или 90°: выровняйте точку трассы по высоте патрубка.",
+                error="К патрубку труба подходит под углом, кратным 15°: выровняйте точку трассы.",
             )
         return _Target(px, py, box, port, True)
     def _draw_start_point(self, tx: float, ty: float) -> tuple[float, float]:
@@ -1524,13 +1846,13 @@ class PlanScene(QGraphicsScene):
             return attach_point(s, (tx, ty), self._draw_start_port)
         return (s.x_mm, s.y_mm)
     def _start_link_ok(self, tx: float, ty: float) -> bool:
-        """Можно ли провести трубу от начала цепочки к точке (с учётом углов 0/45/90)."""
+        """Можно ли провести трубу от начала цепочки к точке (с учётом углов, кратных 15°)."""
         s = self._draw_start_node
         if s is None:
             return True
         if s.node_type not in BOX_NODE_TYPES:
             return is_angle_multiple((s.x_mm, s.y_mm), (tx, ty))
-        if s.node_type == NodeType.COLLECTOR:
+        if s.node_type in (NodeType.COLLECTOR, NodeType.UMBRELLA):
             return collector_attach(s, (tx, ty)) is not None
         if self._draw_start_port is None:
             return False
@@ -1539,17 +1861,17 @@ class PlanScene(QGraphicsScene):
             return False
         return is_angle_multiple((px, py), (tx, ty))
     def _snap_from_box_start(self, x: float, y: float, system_id: int) -> tuple[float, float, NetworkNode | None]:
-        """Привязка точки, когда трасса начата от коллектора или установки."""
+        """Привязка точки, когда трасса начата от коллектора, зонта или установки."""
         start = self._draw_start_node
         assert start is not None
         existing = self._find_nearest_node(x, y, system_id)
         if existing is not None:
             if self._start_link_ok(existing.x_mm, existing.y_mm):
                 return (existing.x_mm, existing.y_mm, existing)
-            self.status_hint.emit("Труба от оборудования идёт прямо от его стороны (0°, 45° или 90°).")
+            self.status_hint.emit("Труба от оборудования идёт под углом, кратным 15°.")
         if self.snap_grid_enabled:
             x, y = snap_to_grid(x, y, self.grid_step_mm)
-        if start.node_type == NodeType.COLLECTOR:
+        if start.node_type in (NodeType.COLLECTOR, NodeType.UMBRELLA):
             x0, y0, x1, y1 = box_rect(start)
             w, h = box_size(start)
             dx, dy = x - start.x_mm, y - start.y_mm
@@ -1574,15 +1896,22 @@ class PlanScene(QGraphicsScene):
         if port is None:
             return (x, y, None)
         (ox, oy), (nx, ny) = box_ports(start)[port]
-        x, y = snap_ortho_angle((ox, oy), (x, y), step_deg=45.0)
+        x, y = snap_ortho_angle((ox, oy), (x, y), step_deg=15.0)
         if (x - ox) * nx + (y - oy) * ny <= 0:
             x, y = ox + nx * 250.0, oy + ny * 250.0
         return (x, y, None)
-    def _box_placement_error(self, node: NetworkNode) -> str:
+    def _box_placement_error(
+        self,
+        node: NetworkNode,
+        ignore_node_id: int | None = None,
+        ignore_seg_id: int | None = None,
+    ) -> str:
         """Пустая строка — бокс можно поставить; иначе причина отказа."""
         x0, y0, x1, y1 = box_rect(node)
         for it in self._node_items.values():
             o = it.node
+            if ignore_node_id is not None and o.id == ignore_node_id:
+                continue
             if o.node_type in BOX_NODE_TYPES:
                 ox0, oy0, ox1, oy1 = box_rect(o)
                 if x0 < ox1 and ox0 < x1 and y0 < oy1 and oy0 < y1:
@@ -1590,6 +1919,8 @@ class PlanScene(QGraphicsScene):
             elif x0 < o.x_mm < x1 and y0 < o.y_mm < y1:
                 return "В этом месте уже есть элементы трассы. Выберите свободное место."
         for d in self._duct_items.values():
+            if ignore_seg_id is not None and d.segment.id == ignore_seg_id:
+                continue
             (ax, ay), (bx, by) = d.end_points()
             steps = max(2, int(math.hypot(bx - ax, by - ay) / 50.0))
             for i in range(steps + 1):
@@ -1598,14 +1929,25 @@ class PlanScene(QGraphicsScene):
                 if x0 + 5.0 < px < x1 - 5.0 and y0 + 5.0 < py < y1 - 5.0:
                     return "Здесь проходит воздуховод. Выберите свободное место."
         return ""
-    def _drop_box(self, category: str, x_mm: float, y_mm: float, heater: bool) -> bool:
-        """Поставить коллектор, ПВУ или приточную установку. True — если поставлено."""
+    def _drop_box(
+        self,
+        category: str,
+        x_mm: float,
+        y_mm: float,
+        heater: bool,
+        raw_pos: QPointF | None = None,
+    ) -> bool:
+        """Поставить коллектор, вытяжной зонт, ПВУ или приточную установку. True — если поставлено."""
         sup = self._systems_by_type.get(SystemType.SUPPLY)
         exh = self._systems_by_type.get(SystemType.EXHAUST)
         if category == "collector":
             owner = self._systems_by_type.get(self.active_drop_system)
             node_type = NodeType.COLLECTOR
             prefix = "К"
+        elif category == "umbrella":
+            owner = exh or self._systems_by_type.get(self.active_drop_system)
+            node_type = NodeType.UMBRELLA
+            prefix = "ЗВ"
         elif category == "erv":
             owner = sup
             node_type = NodeType.ERV
@@ -1620,6 +1962,57 @@ class PlanScene(QGraphicsScene):
         if owner is None or owner.id is None:
             self.status_hint.emit("Не найдена система для этого оборудования.")
             return False
+        count = sum(1 for it in self._node_items.values() if it.node.node_type == node_type) + 1
+
+        # Если зонт вытяжной перетащили прямо на свободный конец вытяжной трубы — сразу подключаем к нему!
+        if node_type == NodeType.UMBRELLA and raw_pos is not None:
+            rx, ry = raw_pos.x(), raw_pos.y()
+            best_open: NetworkNode | None = None
+            best_d = 350.0
+            for it in self._node_items.values():
+                cand = it.node
+                if (
+                    cand.system_id == owner.id
+                    and cand.node_type == NodeType.OPEN_END
+                    and len(self.incident_ducts(cand.id)) == 1
+                ):
+                    dist = math.hypot(cand.x_mm - rx, cand.y_mm - ry)
+                    if dist <= best_d:
+                        best_d = dist
+                        best_open = cand
+            if best_open is not None:
+                d_item = self.incident_ducts(best_open.id)[0]
+                a, b = d_item.end_points()
+                prev_pt = a if d_item.end_node.id == best_open.id else b
+                end_pt = (best_open.x_mm, best_open.y_mm)
+                dx, dy = end_pt[0] - prev_pt[0], end_pt[1] - prev_pt[1]
+                ln = math.hypot(dx, dy)
+                if ln > 1.0:
+                    ux, uy = dx / ln, dy / ln
+                    probe = NetworkNode(system_id=owner.id, node_type=NodeType.UMBRELLA)
+                    apply_box_defaults(probe)
+                    half_w, half_h = probe.width_mm / 2.0, probe.height_mm / 2.0
+                    tx = half_w / abs(ux) if abs(ux) > 1e-6 else 1e9
+                    ty = half_h / abs(uy) if abs(uy) > 1e-6 else 1e9
+                    shift = min(tx, ty)
+                    probe.x_mm = round(end_pt[0] + ux * shift, 2)
+                    probe.y_mm = round(end_pt[1] + uy * shift, 2)
+                    if not self._box_placement_error(probe, best_open.id, d_item.segment.id):
+                        best_open.node_type = NodeType.UMBRELLA
+                        best_open.x_mm = probe.x_mm
+                        best_open.y_mm = probe.y_mm
+                        apply_box_defaults(best_open)
+                        best_open.label = f"{prefix}{count}"
+                        self._save_node(best_open)
+                        self._rebuild_node_item(best_open)
+                        d_item.update_geometry()
+                        self.refresh_box_attachments(best_open)
+                        self.status_hint.emit(
+                            f"Подключён Зонт вытяжной {best_open.label} "
+                            f"({best_open.width_mm:.0f}×{best_open.height_mm:.0f} мм, L={best_open.flow_m3h:.0f} м³/ч)."
+                        )
+                        return True
+
         node = NetworkNode(system_id=owner.id, node_type=node_type, x_mm=x_mm, y_mm=y_mm)
         if node_type == NodeType.ERV and exh is not None:
             node.exhaust_system_id = exh.id
@@ -1628,15 +2021,20 @@ class PlanScene(QGraphicsScene):
         if err:
             self.status_hint.emit(err)
             return False
-        count = sum(1 for it in self._node_items.values() if it.node.node_type == node_type) + 1
         node.label = f"{prefix}{count}"
         if self.on_create_node:
             self.on_create_node(node)
         self._add_node_item(node, owner.color_hex)
-        self.status_hint.emit(
-            f"Размещено: {BOX_TITLES[node_type]}. Трубы подводятся инструментом «Приток» или «Вытяжка»: "
-            "кликните по оборудованию (у патрубка), затем ведите трассу."
-        )
+        if node_type == NodeType.UMBRELLA:
+            self.status_hint.emit(
+                f"Размещён Зонт вытяжной {node.label} ({node.width_mm:.0f}×{node.height_mm:.0f} мм, "
+                f"L={node.flow_m3h:.0f} м³/ч). Подведите воздуховод инструментом «Вытяжка (В1)»."
+            )
+        else:
+            self.status_hint.emit(
+                f"Размещено: {BOX_TITLES[node_type]}. Трубы подводятся инструментом «Приток» или «Вытяжка»: "
+                "кликните по оборудованию (у патрубка), затем ведите трассу."
+            )
         self.network_changed.emit()
         return True
     def refresh_box_attachments(self, node: NetworkNode) -> None:
@@ -1781,8 +2179,8 @@ class PlanScene(QGraphicsScene):
         best_node: NetworkNode | None = None
         best_dist = self.node_snap_radius_mm
         for item in self._node_items.values():
-            if item.node.node_type == NodeType.SILENCER:
-                continue  # к глушителю трубы не подключаются
+            if item.node.node_type in (NodeType.SILENCER, NodeType.DAMPER):
+                continue  # к глушителю и дросселю боковые трубы не подключаются
             if item.node.node_type in BOX_NODE_TYPES:
                 continue  # к боксам подключаются через _resolve_box_target
             if system_id is not None and item.node.system_id != system_id:
@@ -1872,7 +2270,7 @@ class PlanScene(QGraphicsScene):
         self.status_hint.emit(f"Автоматически вставлен тройник Ø{old_seg.diameter_mm}.")
         return junction
     def _snap_draw_point(self, scene_pos: QPointF, system_id: int) -> tuple[float, float, NetworkNode | None]:
-        """Привязка точки: к узлу (если угол допустим), к сетке, затем к углам 0/45/90°."""
+        """Привязка точки: к узлу (если угол допустим), затем к углам поворота 15°/30°/45°/60°/90° и сетке."""
         x, y = scene_pos.x(), scene_pos.y()
         start = self._draw_start_node
         if start is not None and start.node_type in BOX_NODE_TYPES:
@@ -1881,13 +2279,32 @@ class PlanScene(QGraphicsScene):
         if existing is not None:
             if start is None or existing is start:
                 return (existing.x_mm, existing.y_mm, existing)
-            if is_angle_multiple((start.x_mm, start.y_mm), (existing.x_mm, existing.y_mm)):
+            if is_angle_multiple((start.x_mm, start.y_mm), (existing.x_mm, existing.y_mm), step_deg=15.0):
                 return (existing.x_mm, existing.y_mm, existing)
-            self.status_hint.emit("Подключение к узлу под углом, не кратным 45°, невозможно.")
+            self.status_hint.emit("Подключение к узлу под углом, не кратным 15°, невозможно.")
+        if start is None:
+            if self.snap_grid_enabled:
+                x, y = snap_to_grid(x, y, self.grid_step_mm)
+            return (x, y, None)
+
+        s_xy = (start.x_mm, start.y_mm)
+        if self._draw_prev_node is not None:
+            p_xy = (self._draw_prev_node.x_mm, self._draw_prev_node.y_mm)
+            x, y = snap_continuation_point(p_xy, s_xy, (x, y))
+        else:
+            x, y = snap_ortho_angle(s_xy, (x, y), step_deg=15.0)
+
         if self.snap_grid_enabled:
-            x, y = snap_to_grid(x, y, self.grid_step_mm)
-        if start is not None:
-            x, y = snap_ortho_angle((start.x_mm, start.y_mm), (x, y), step_deg=45.0)
+            dx, dy = x - s_xy[0], y - s_xy[1]
+            dist = math.hypot(dx, dy)
+            if dist > 1e-6:
+                ux, uy = dx / dist, dy / dist
+                if abs(uy) < 1e-4 or abs(ux) < 1e-4:
+                    x, y = snap_to_grid(x, y, self.grid_step_mm)
+                else:
+                    snapped_dist = round(dist / 50.0) * 50.0
+                    x = round(s_xy[0] + ux * snapped_dist, 2)
+                    y = round(s_xy[1] + uy * snapped_dist, 2)
         return (x, y, None)
     def _resolve_target(self, scene_pos: QPointF, sys_obj: VentSystem) -> _Target:
         """Куда придёт труба: на бокс (с учётом патрубка) или в обычную точку трассы."""
@@ -1932,7 +2349,18 @@ class PlanScene(QGraphicsScene):
                     self.status_hint.emit(tgt.error)
                 else:
                     length = calc_segment_length_mm((x0, y0), (tgt.x, tgt.y))
-                    self.status_hint.emit(f"Длина участка: {length:.0f} мм (Ø{self.active_diameter_mm})")
+                    turn_txt = ""
+                    if self._draw_prev_node is not None and length >= 10.0:
+                        ang = detect_turn_angle_deg(
+                            (self._draw_prev_node.x_mm, self._draw_prev_node.y_mm),
+                            (x0, y0),
+                            (tgt.x, tgt.y),
+                        )
+                        if ang >= 10.0:
+                            turn_txt = f", поворот {ang:.0f}°"
+                    self.status_hint.emit(
+                        f"Длина участка: {length:.0f} мм{turn_txt} (Ø{self.active_diameter_mm})"
+                    )
         super().mouseMoveEvent(event)
     def mousePressEvent(self, event: QGraphicsSceneMouseEvent) -> None:
         if event.button() == Qt.MouseButton.RightButton:
@@ -1992,8 +2420,9 @@ class PlanScene(QGraphicsScene):
                                 f"Патрубок «{PORT_TITLES[tgt.port]}»: укажите следующую точку трассы (ПКМ — завершить)."
                             )
                         else:
+                            box_title = BOX_TITLES.get(tgt.node.node_type, "Оборудование")
                             self.status_hint.emit(
-                                "Коллектор: укажите точку напротив нужной стороны, труба выйдет прямо от неё."
+                                f"{box_title}: укажите точку напротив нужной стороны, труба выйдет прямо от неё."
                             )
                         event.accept()
                         return
@@ -2130,6 +2559,19 @@ class PlanScene(QGraphicsScene):
             else:
                 event.ignore()
             return
+        if category == "damper":
+            if self._drop_damper(event.scenePos()):
+                event.acceptProposedAction()
+            else:
+                event.ignore()
+            return
+        if category == "elbow":
+            angle = int(payload.get("angle", 90) or 90)
+            if self._drop_elbow(angle, event.scenePos()):
+                event.acceptProposedAction()
+            else:
+                event.ignore()
+            return
         if category == "tee":
             if self._drop_tee(event.scenePos()):
                 event.acceptProposedAction()
@@ -2150,8 +2592,8 @@ class PlanScene(QGraphicsScene):
             return
         pos = event.scenePos()
         x_mm, y_mm = snap_to_grid(pos.x(), pos.y(), self.grid_step_mm) if self.snap_grid_enabled else (pos.x(), pos.y())
-        if category in ("collector", "erv", "supply_unit"):
-            if self._drop_box(str(category), x_mm, y_mm, bool(payload.get("heater", False))):
+        if category in ("collector", "umbrella", "erv", "supply_unit"):
+            if self._drop_box(str(category), x_mm, y_mm, bool(payload.get("heater", False)), raw_pos=pos):
                 event.acceptProposedAction()
             else:
                 event.ignore()
@@ -2278,7 +2720,7 @@ class PlanScene(QGraphicsScene):
                         self.on_delete_segment(seg_id)
         for item in selected:
             if isinstance(item, NodeGraphicsItem):
-                if item.node.node_type == NodeType.SILENCER and self._remove_silencer_merge(item):
+                if item.node.node_type in (NodeType.SILENCER, NodeType.DAMPER) and self._remove_silencer_merge(item):
                     continue
                 node_id = item.node.id
                 # Remove any attached duct graphics items first
