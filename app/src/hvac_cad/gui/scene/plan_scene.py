@@ -1494,8 +1494,8 @@ class PlanScene(QGraphicsScene):
             d0, d1 = ducts
             # Подвижная сторона (свободная от вентилятора и стационарных боксов)
             f0, f1 = self._far_node(d0, n), self._far_node(d1, n)
-            c1 = self._far_component(n, d0, f1) if f1.node_type not in BOX_NODE_TYPES else None
-            c0 = self._far_component(n, d1, f0) if f0.node_type not in BOX_NODE_TYPES else None
+            c1 = self._far_component(n, d1, f1) if f1.node_type not in BOX_NODE_TYPES else None
+            c0 = self._far_component(n, d0, f0) if f0.node_type not in BOX_NODE_TYPES else None
             c1_free = c1 is not None and not self._subtree_is_anchored(c1)
             c0_free = c0 is not None and not self._subtree_is_anchored(c0)
             if c1_free:
@@ -1596,10 +1596,10 @@ class PlanScene(QGraphicsScene):
         comp = None
         fixed_item = item_a
         fallback_choice: tuple[DuctGraphicsItem, list[NetworkNode]] | None = None
-        for fix_it, _mov_it, mov_node in raw_candidates:
+        for fix_it, mov_it, mov_node in raw_candidates:
             if mov_node.node_type in BOX_NODE_TYPES or mov_node.node_type == NodeType.FAN:
                 continue
-            c = self._far_component(elbow, fix_it, mov_node)
+            c = self._far_component(elbow, mov_it, mov_node)
             if c is None:
                 continue
             if not self._subtree_is_anchored(c):
