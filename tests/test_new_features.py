@@ -342,10 +342,12 @@ def test_gui_drag_drop_elbows_damper_and_umbrella(tmp_path: Path, monkeypatch) -
     elbows = [it for it in scene._node_items.values() if it.node.node_type == NodeType.ELBOW]
     assert len(elbows) == 1
 
-    # Drop 15° elbow onto the middle of the first segment (around x=2100, y=0)
+    # Drop 15° elbow onto the middle of the second segment (around x=2100, y=0)
     assert scene._drop_elbow(15, QPointF(2100.0, -30.0)) is True
     elbows = [it for it in scene._node_items.values() if it.node.node_type == NodeType.ELBOW]
     assert len(elbows) == 2
+    # Fan and inline damper remain anchored while the free tail rotates!
+    assert n1.x_mm == pytest.approx(0.0) and n1.y_mm == pytest.approx(0.0)
 
     # Inspect umbrella, damper, and elbow in PropertiesDock without error
     umb_item = scene._node_items[umbrellas[0].id]

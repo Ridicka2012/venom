@@ -1360,6 +1360,17 @@ class PlanScene(QGraphicsScene):
         )
         return True
 
+    def _subtree_is_anchored(self, nodes: list[NetworkNode]) -> bool:
+        """True, если поддерево содержит вентилятор или примыкает к стационарному боксу."""
+        for n in nodes:
+            if n.node_type == NodeType.FAN or n.node_type in BOX_NODE_TYPES:
+                return True
+            for d_it in self.incident_ducts(n.id):
+                other = d_it.end_node if d_it.start_node.id == n.id else d_it.start_node
+                if other.node_type in BOX_NODE_TYPES:
+                    return True
+        return False
+
     def _rotate_nodes_around(
         self,
         nodes: list[NetworkNode],
@@ -1369,6 +1380,7 @@ class PlanScene(QGraphicsScene):
         """Повернуть поддерево узлов вокруг точки pivot на угол delta_rad (рад) и обновить графику."""
         cos_a = math.cos(delta_rad)
         sin_a = math.sin(delta_rad)
+        delta_deg = math.degrees(delta_rad)
         px, py = pivot
         for it in self._duct_items.values():
             it.prepareGeometryChange()
@@ -1378,6 +1390,8 @@ class PlanScene(QGraphicsScene):
             dy = n.y_mm - py
             n.x_mm = round(px + dx * cos_a - dy * sin_a, 2)
             n.y_mm = round(py + dx * sin_a + dy * cos_a, 2)
+            if n.node_type in (NodeType.DAMPER, NodeType.SILENCER):
+                n.rotation_deg = round((float(n.rotation_deg or 0.0) + delta_deg) % 360.0, 1)
             if n.id is not None:
                 ids.add(n.id)
             if self.on_update_node:
@@ -1478,11 +1492,17 @@ class PlanScene(QGraphicsScene):
             if len(ducts) != 2:
                 continue
             d0, d1 = ducts
-            # Подвижная сторона (не упирающаяся в бокс/вентилятор, если возможно)
+            # Подвижная сторона (свободная от вентилятора и стационарных боксов)
             f0, f1 = self._far_node(d0, n), self._far_node(d1, n)
             c1 = self._far_component(n, d0, f1) if f1.node_type not in BOX_NODE_TYPES else None
             c0 = self._far_component(n, d1, f0) if f0.node_type not in BOX_NODE_TYPES else None
-            if c1 is not None and (c0 is None or f0.node_type == NodeType.FAN):
+            c1_free = c1 is not None and not self._subtree_is_anchored(c1)
+            c0_free = c0 is not None and not self._subtree_is_anchored(c0)
+            if c1_free:
+                fixed_d, mov_far, comp = d0, f1, c1
+            elif c0_free:
+                fixed_d, mov_far, comp = d1, f0, c0
+            elif c1 is not None:
                 fixed_d, mov_far, comp = d0, f1, c1
             elif c0 is not None:
                 fixed_d, mov_far, comp = d1, f0, c0
@@ -1572,17 +1592,24 @@ class PlanScene(QGraphicsScene):
             return False
 
         prefer_b = self.flow_sign(old) >= 0
-        candidates = [(item_a, item_b, n_end), (item_b, item_a, n_start)] if prefer_b else [(item_b, item_a, n_start), (item_a, item_b, n_end)]
+        raw_candidates = [(item_a, item_b, n_end), (item_b, item_a, n_start)] if prefer_b else [(item_b, item_a, n_start), (item_a, item_b, n_end)]
         comp = None
         fixed_item = item_a
-        for fix_it, _mov_it, mov_node in candidates:
+        fallback_choice: tuple[DuctGraphicsItem, list[NetworkNode]] | None = None
+        for fix_it, _mov_it, mov_node in raw_candidates:
             if mov_node.node_type in BOX_NODE_TYPES or mov_node.node_type == NodeType.FAN:
                 continue
             c = self._far_component(elbow, fix_it, mov_node)
-            if c is not None:
+            if c is None:
+                continue
+            if not self._subtree_is_anchored(c):
                 comp = c
                 fixed_item = fix_it
                 break
+            if fallback_choice is None:
+                fallback_choice = (fix_it, c)
+        if comp is None and fallback_choice is not None:
+            fixed_item, comp = fallback_choice
         if comp is None:
             nit = self._node_items.get(elbow.id) if elbow.id is not None else None
             if nit is not None:
