@@ -38,7 +38,7 @@ jobs:
       - name: Run automated smoke tests
         env:
           QT_QPA_PLATFORM: offscreen
-        run: pytest -v
+        run: pytest -v --tb=short
 
       - name: Build single-file portable Windows archive
         run: python scripts/build_portable_zip.py -o dist/HVAC_CAD_MVP.zip
