@@ -231,17 +231,22 @@ def build_portable_zip(
 
 def upload_to_github_release(zip_path: pathlib.Path, tag: str) -> None:
     """Опубликовать или обновить единый архив в GitHub Releases."""
-    branch = subprocess.check_output(
-        ["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=REPO_ROOT, text=True
+    import os
+
+    commit_sha = subprocess.check_output(
+        ["git", "rev-parse", "HEAD"], cwd=REPO_ROOT, text=True
     ).strip()
-    commit_short = subprocess.check_output(
-        ["git", "rev-parse", "--short", "HEAD"], cwd=REPO_ROOT, text=True
+    commit_short = commit_sha[:7]
+    branch = os.environ.get("GITHUB_REF_NAME") or subprocess.check_output(
+        ["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=REPO_ROOT, text=True
     ).strip()
 
     notes = (
-        "Готовая к запуску сборка **HVAC CAD MVP** для Windows одним файлом (включает встроенный Python `runtime` и актуальный код `app`).\n\n"
-        f"- Коммит: `{commit_short}` (ветка `{branch}`)\n"
-        "- **Как запустить**: скачайте `HVAC_CAD_MVP.zip`, полностью распакуйте в отдельную папку и запустите `HVAC_CAD_MVP.vbs` (или `HVAC_CAD_MVP.bat`)."
+        "Готовая к запуску сборка **HVAC CAD MVP** для Windows одним файлом "
+        "(включает встроенный Python `runtime` и актуальный код `app`).\n\n"
+        f"- Коммит: `{commit_short}` (`{branch}`)\n"
+        "- **Как запустить**: скачайте `HVAC_CAD_MVP.zip`, полностью распакуйте "
+        "в отдельную папку и запустите `HVAC_CAD_MVP.vbs` (или `HVAC_CAD_MVP.bat`)."
     )
 
     exists = subprocess.run(
@@ -269,7 +274,7 @@ def upload_to_github_release(zip_path: pathlib.Path, tag: str) -> None:
                 tag,
                 str(zip_path),
                 "--target",
-                branch,
+                commit_sha,
                 "--title",
                 "HVAC CAD MVP — Актуальная сборка (Windows, 1 файл)",
                 "--notes",
