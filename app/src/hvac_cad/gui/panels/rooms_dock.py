@@ -67,8 +67,8 @@ class RoomsDock(QDockWidget):
         self._new_room_type_combo = QComboBox()
         self._new_room_type_combo.setToolTip("Тип добавляемого помещения с нормативами СП")
         for rtype, preset in ROOM_TYPE_PRESETS.items():
-            self._new_room_type_combo.addItem(preset.label, rtype)
-        default_idx = self._new_room_type_combo.findData(RoomType.LIVING_ROOM)
+            self._new_room_type_combo.addItem(preset.label, rtype.value)
+        default_idx = self._new_room_type_combo.findData(RoomType.LIVING_ROOM.value)
         if default_idx >= 0:
             self._new_room_type_combo.setCurrentIndex(default_idx)
 
@@ -153,8 +153,8 @@ class RoomsDock(QDockWidget):
 
             type_combo = QComboBox()
             for rtype, preset in ROOM_TYPE_PRESETS.items():
-                type_combo.addItem(preset.label, rtype)
-            t_idx = type_combo.findData(room.room_type)
+                type_combo.addItem(preset.label, rtype.value)
+            t_idx = type_combo.findData(room.room_type.value)
             if t_idx >= 0:
                 type_combo.setCurrentIndex(t_idx)
             type_combo.setToolTip(tooltip)
@@ -165,8 +165,8 @@ class RoomsDock(QDockWidget):
 
             method_combo = QComboBox()
             for method_enum, label in _METHOD_LABELS.items():
-                method_combo.addItem(label, method_enum)
-            m_idx = method_combo.findData(room.calc_method)
+                method_combo.addItem(label, method_enum.value)
+            m_idx = method_combo.findData(room.calc_method.value)
             if m_idx >= 0:
                 method_combo.setCurrentIndex(m_idx)
             method_combo.setToolTip(tooltip)
@@ -180,8 +180,10 @@ class RoomsDock(QDockWidget):
 
     def _add_room(self) -> None:
         num = str(101 + len(self._rooms))
-        selected_type = self._new_room_type_combo.currentData()
-        if not isinstance(selected_type, RoomType):
+        raw_type = self._new_room_type_combo.currentData()
+        try:
+            selected_type = RoomType(str(raw_type))
+        except ValueError:
             selected_type = RoomType.LIVING_ROOM
         preset = ROOM_TYPE_PRESETS[selected_type]
         room = Room(
@@ -199,15 +201,23 @@ class RoomsDock(QDockWidget):
         self._rooms.append(room)
         self.recalculate_all()
 
-    def _on_room_type_changed(self, row: int, new_type: RoomType | None) -> None:
-        if self._loading or new_type is None or not (0 <= row < len(self._rooms)):
+    def _on_room_type_changed(self, row: int, raw_type: object) -> None:
+        if self._loading or raw_type is None or not (0 <= row < len(self._rooms)):
+            return
+        try:
+            new_type = RoomType(str(raw_type))
+        except ValueError:
             return
         room = self._rooms[row]
         apply_room_type_preset(room, new_type, update_name_if_generic=True)
         self.recalculate_all()
 
-    def _on_method_changed(self, row: int, new_method: AirCalcMethod | None) -> None:
-        if self._loading or new_method is None or not (0 <= row < len(self._rooms)):
+    def _on_method_changed(self, row: int, raw_method: object) -> None:
+        if self._loading or raw_method is None or not (0 <= row < len(self._rooms)):
+            return
+        try:
+            new_method = AirCalcMethod(str(raw_method))
+        except ValueError:
             return
         room = self._rooms[row]
         if (

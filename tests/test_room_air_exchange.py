@@ -186,7 +186,7 @@ def test_rooms_dock_type_switching_and_manual_mode() -> None:
     app = QApplication.instance() or QApplication([])
     assert app is not None
     dock = RoomsDock()
-    idx_kit = dock._new_room_type_combo.findData(RoomType.KITCHEN_GAS)
+    idx_kit = dock._new_room_type_combo.findData(RoomType.KITCHEN_GAS.value)
     dock._new_room_type_combo.setCurrentIndex(idx_kit)
     dock._add_room()
 
@@ -199,7 +199,7 @@ def test_rooms_dock_type_switching_and_manual_mode() -> None:
     # Переключаем тип помещения в таблице на Производственное / цех
     type_cb = dock._table.cellWidget(0, RoomsDock.COL_TYPE)
     assert isinstance(type_cb, QComboBox)
-    type_cb.setCurrentIndex(type_cb.findData(RoomType.PRODUCTION))
+    type_cb.setCurrentIndex(type_cb.findData(RoomType.PRODUCTION.value))
     assert dock._rooms[0].room_type == RoomType.PRODUCTION
     assert dock._rooms[0].calc_supply_m3h == pytest.approx(240.0)  # max(3*60=180, 4*60=240)
     assert dock._rooms[0].calc_exhaust_m3h == pytest.approx(240.0)
@@ -207,7 +207,7 @@ def test_rooms_dock_type_switching_and_manual_mode() -> None:
     # Переключаем метод на Ручной ввод
     method_cb = dock._table.cellWidget(0, RoomsDock.COL_METHOD)
     assert isinstance(method_cb, QComboBox)
-    method_cb.setCurrentIndex(method_cb.findData(AirCalcMethod.MANUAL))
+    method_cb.setCurrentIndex(method_cb.findData(AirCalcMethod.MANUAL.value))
     assert dock._rooms[0].calc_method == AirCalcMethod.MANUAL
     dock._table.item(0, RoomsDock.COL_SUPPLY).setText("350")
     assert dock._rooms[0].calc_supply_m3h == pytest.approx(350.0)
