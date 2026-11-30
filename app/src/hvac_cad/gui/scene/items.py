@@ -142,24 +142,42 @@ class _ReducerCallout(QGraphicsItem):
         self._font = QFont("Segoe UI", 8)
         self._text_w = 0.0
         self._text_h = 12.0
+        self._dx_px = self.LEADER_PX
+        self._dy_px = -self.LEADER_PX
 
-    def set_content(self, text: str, color: QColor) -> None:
+    def set_content(
+        self,
+        text: str,
+        color: QColor,
+        dx_px: float | None = None,
+        dy_px: float | None = None,
+    ) -> None:
         self.prepareGeometryChange()
         self._text = text
         self._color = QColor(color)
+        if dx_px is not None:
+            self._dx_px = float(dx_px)
+        if dy_px is not None:
+            self._dy_px = float(dy_px)
         fm = QFontMetricsF(self._font)
         self._text_w = fm.horizontalAdvance(text)
         self._text_h = fm.height()
         self.update()
 
+    def _shelf_endpoints(self) -> tuple[float, float, float]:
+        shelf_w = self._text_w + 8.0
+        if self._dx_px >= 0.0:
+            return self._dx_px, self._dx_px + shelf_w, self._dx_px
+        return self._dx_px, self._dx_px - shelf_w, self._dx_px - shelf_w
+
     def boundingRect(self) -> QRectF:
-        lead = self.LEADER_PX
-        return QRectF(
-            -3.0,
-            -lead - self._text_h - 6.0,
-            lead + self._text_w + 16.0,
-            lead + self._text_h + 10.0,
-        )
+        x1, x2, _sleft = self._shelf_endpoints()
+        y1 = self._dy_px
+        min_x = min(0.0, x1, x2) - 4.0
+        max_x = max(0.0, x1, x2) + 6.0
+        min_y = min(0.0, y1 - self._text_h - 6.0) - 3.0
+        max_y = max(0.0, y1 + 4.0) + 3.0
+        return QRectF(min_x, min_y, max_x - min_x, max_y - min_y)
 
     def paint(
         self,
@@ -168,17 +186,28 @@ class _ReducerCallout(QGraphicsItem):
         widget: QWidget | None = None,
     ) -> None:
         del option, widget
-        lead = self.LEADER_PX
+        if not self._text:
+            return
+        x1, x2, s_left = self._shelf_endpoints()
+        y1 = self._dy_px
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QBrush(QColor(255, 255, 255, 215)))
+        painter.drawRoundedRect(
+            QRectF(s_left + 1.0, y1 - self._text_h - 1.0, self._text_w + 6.0, self._text_h),
+            2.0,
+            2.0,
+        )
         pen = QPen(self._color)
-        pen.setWidthF(1.0)
+        pen.setWidthF(1.1)
         pen.setCosmetic(True)
         painter.setPen(pen)
         painter.setBrush(QBrush(self._color))
         painter.drawEllipse(QPointF(0.0, 0.0), 2.0, 2.0)
-        painter.drawLine(QPointF(0.0, 0.0), QPointF(lead, -lead))
-        painter.drawLine(QPointF(lead, -lead), QPointF(lead + self._text_w + 8.0, -lead))
+        painter.drawLine(QPointF(0.0, 0.0), QPointF(x1, y1))
+        painter.drawLine(QPointF(x1, y1), QPointF(x2, y1))
         painter.setFont(self._font)
-        painter.drawText(QPointF(lead + 4.0, -lead - 3.0), self._text)
+        painter.setPen(QPen(QColor("#111111")))
+        painter.drawText(QPointF(s_left + 4.0, y1 - 3.0), self._text)
 
 
 class _DuctGeom:
@@ -794,11 +823,21 @@ class NodeGraphicsItem(QGraphicsItem):
             new_len, new_diam = sc.silencer_dims(self.node)
         new_dir = self._sil_dir
         if sc is not None and self.node.id is not None and hasattr(sc, "incident_ducts"):
-            for it in sc.incident_ducts(self.node.id):
+            ducts = sc.incident_ducts(self.node.id)
+            fallback_dir: Point | None = None
+            for it in ducts:
                 d = it.dir_from_node(self.node.id)
-                if d is not None:
+                if d is None:
+                    continue
+                if fallback_dir is None:
+                    fallback_dir = d
+                other = it.end_node if it.start_node.id == self.node.id else it.start_node
+                if other.node_type != NodeType.REDUCER:
                     new_dir = d
+                    fallback_dir = None
                     break
+            if fallback_dir is not None:
+                new_dir = fallback_dir
         changed = (
             abs(new_len - self._sil_len) > 1e-6
             or abs(new_diam - self._sil_diam) > 1e-6
@@ -834,7 +873,37 @@ class NodeGraphicsItem(QGraphicsItem):
             self._callout = _ReducerCallout(self)
         return self._callout
 
+    def apply_scene_callout(
+        self,
+        anchor: Point | None,
+        text: str,
+        dx_px: float = 26.0,
+        dy_px: float = -26.0,
+        visible: bool = True,
+    ) -> None:
+        """Установить универсальную выносную сноску по расчёту сцены."""
+        if not visible or not text or anchor is None:
+            if self._callout is not None:
+                self._callout.setVisible(False)
+            if not self._is_box():
+                self._text.setVisible(not visible)
+            return
+        co = self._ensure_callout()
+        co.setPos(anchor[0] - self.node.x_mm, anchor[1] - self.node.y_mm)
+        co.set_content(text, self.color.darker(145), dx_px, dy_px)
+        co.setVisible(True)
+        if not self._is_box():
+            self._text.setVisible(False)
+
     def _update_callout(self) -> None:
+        sc = self.scene()
+        if sc is not None and hasattr(sc, "show_callouts") and not getattr(sc, "show_callouts", True):
+            if self._callout is not None:
+                self._callout.setVisible(False)
+            return
+        if sc is not None and hasattr(sc, "has_universal_callouts"):
+            # Универсальная раскладка сносок управляется на уровне PlanScene
+            return
         g = self._active_red()
         if g is None:
             if self._callout is not None:
@@ -1267,7 +1336,12 @@ class NodeGraphicsItem(QGraphicsItem):
         node = self.node
         text = node.label or BOX_TITLES.get(node.node_type, "")
         if node.node_type == NodeType.ERV:
+            if node.flow_m3h > 0:
+                text += f"  L={node.flow_m3h:g} м³/ч"
             text += f"  η={node.recovery_eff_pct:g} %"
+        elif node.node_type == NodeType.SUPPLY_UNIT:
+            if node.flow_m3h > 0:
+                text += f"  L={node.flow_m3h:g} м³/ч"
         elif node.node_type == NodeType.UMBRELLA:
             w, h = box_size(node)
             text += f" ({w:.0f}×{h:.0f})"
@@ -1337,6 +1411,10 @@ class NodeGraphicsItem(QGraphicsItem):
             painter.drawRect(QRectF(-r, -r, 2 * r, 2 * r))
             painter.drawLine(QPointF(-r, -r), QPointF(r, r))
             painter.drawLine(QPointF(-r, r), QPointF(r, -r))
+            sc = self.scene()
+            if sc is not None and hasattr(sc, "is_node_auto_end_elbow") and sc.is_node_auto_end_elbow(self.node):
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.drawEllipse(QPointF(0, 0), r * 0.62, r * 0.62)
         elif nt == NodeType.REDUCER:
             self._paint_reducer(painter, selected)
         elif nt == NodeType.SILENCER:
@@ -1355,9 +1433,18 @@ class NodeGraphicsItem(QGraphicsItem):
         elif nt in (NodeType.JUNCTION, NodeType.CROSS):
             self._paint_fitting(painter, selected)
         else:
-            r = 55.0
-            painter.setBrush(QBrush(self.color.lighter(150)))
-            painter.drawEllipse(QPointF(0, 0), r, r)
+            sc = self.scene()
+            if sc is not None and hasattr(sc, "is_node_auto_end_elbow") and sc.is_node_auto_end_elbow(self.node):
+                # Вертикальный отвод 90° на конце ветки (опуск/подъём по ГОСТ 21.602)
+                r_out = 85.0
+                painter.setBrush(QBrush(QColor("#FFFFFF")))
+                painter.drawEllipse(QPointF(0, 0), r_out, r_out)
+                painter.setBrush(QBrush(self.color))
+                painter.drawEllipse(QPointF(0, 0), 30.0, 30.0)
+            else:
+                r = 50.0
+                painter.setBrush(QBrush(self.color.lighter(150)))
+                painter.drawEllipse(QPointF(0, 0), r, r)
 
     def _place_label(self) -> None:
         if self._is_box():

@@ -10,6 +10,13 @@ import ezdxf
 from hvac_cad.db.catalog_repo import CatalogRepository
 from hvac_cad.domain.enums import BOX_NODE_TYPES, DuctRenderMode, NodeType, SystemType
 from hvac_cad.domain.project_models import ProjectData
+from hvac_cad.export.callouts import (
+    box_obstacle_rects,
+    build_callout_specs,
+    find_system_root_ids,
+    is_auto_end_elbow_90,
+    place_callouts,
+)
 from hvac_cad.export.duct_layout import (
     build_box_layouts,
     build_damper_layout,
@@ -56,6 +63,7 @@ def export_project_to_dxf(
     project: ProjectData,
     output_dxf_path: str | Path,
     catalog_repo: CatalogRepository | None = None,
+    show_callouts: bool = True,
 ) -> Path:
     """Export duct network and annotations to DXF R2010 with standard HVAC layers (mm units)."""
     out_path = Path(output_dxf_path)
@@ -136,10 +144,7 @@ def export_project_to_dxf(
         b_node = nodes_by_id.get(seg.end_node_id)
         if a_node is None or b_node is None:
             return None
-        if a_node.node_type in BOX_NODE_TYPES or b_node.node_type in BOX_NODE_TYPES:
-            pts = segment_end_points(a_node, b_node, seg.start_port, seg.end_port)
-        else:
-            pts = sil_geo.trimmed_points(seg)
+        pts = sil_geo.trimmed_points(seg)
         if pts is None:
             return None
         (ax, ay), (bx, by) = pts
@@ -244,21 +249,6 @@ def export_project_to_dxf(
             except (TypeError, ValueError, IndexError):
                 pass
 
-        # Сноска «Переход Ø…/Ø…»: наклонная линия 45°, полка и подпись над ней
-        plain_text = reducer_callout_text(g)
-        dxf_text = plain_text.replace("Ø", "%%c")
-        shelf_mm = len(plain_text) * _CHAR_W_MM + CALLOUT_SHELF_PAD_MM
-        p0, p1, p2 = reducer_callout_points(g, CALLOUT_LEADER_MM, shelf_mm)
-        c0 = to_cad(*_xy(p0))
-        c1 = to_cad(*_xy(p1))
-        c2 = to_cad(*_xy(p2))
-        msp.add_lwpolyline([c0, c1, c2], dxfattribs={"layer": "VENT_ANNOT"})
-        msp.add_text(
-            dxf_text,
-            height=LABEL_HEIGHT_MM,
-            dxfattribs={"layer": "VENT_ANNOT", "insert": (c1[0] + 40.0, c1[1] + 30.0)},
-        )
-
     # ---------------------------------------------------------------- боксы
     equip = {"layer": "VENT_EQUIP"}
     for bl in build_box_layouts(project):
@@ -319,23 +309,26 @@ def export_project_to_dxf(
             )
 
     # ---------------------------------------------------------------- узлы
+    root_ids = find_system_root_ids(project.nodes, project.segments)
     for node in project.nodes:
         if node.node_type in BOX_NODE_TYPES:
             continue  # боксы уже нарисованы выше вместе с подписями
         cx, cy = to_cad(node.x_mm, node.y_mm)
+        n_inc = incident_count.get(node.id or -1, 0)
 
         if node.node_type == NodeType.SILENCER:
             corners = [to_cad(px, py) for px, py in sil_geo.corners(node)]
             msp.add_lwpolyline(corners, close=True, dxfattribs={"layer": "VENT_EQUIP"})
             for (ax, ay), (bx, by) in sil_geo.flange_lines(node) + sil_geo.baffle_lines(node):
                 msp.add_line(to_cad(ax, ay), to_cad(bx, by), dxfattribs={"layer": "VENT_EQUIP"})
-            top_y = max(p[1] for p in corners)
-            length_mm, diameter_mm = sil_geo.dims(node)
-            msp.add_text(
-                f"{node.label or 'Ш'}: %%c{diameter_mm:.0f}x{length_mm:.0f}",
-                height=LABEL_HEIGHT_MM,
-                dxfattribs={"layer": "VENT_ANNOT", "insert": (cx - length_mm / 2.0, top_y + 60.0)},
-            )
+            if not show_callouts:
+                top_y = max(p[1] for p in corners)
+                length_mm, diameter_mm = sil_geo.dims(node)
+                msp.add_text(
+                    f"{node.label or 'Ш'}: %%c{diameter_mm:.0f}x{length_mm:.0f}",
+                    height=LABEL_HEIGHT_MM,
+                    dxfattribs={"layer": "VENT_ANNOT", "insert": (cx - length_mm / 2.0, top_y + 60.0)},
+                )
             continue
 
         if node.node_type == NodeType.DAMPER:
@@ -354,15 +347,16 @@ def export_project_to_dxf(
                 radius=dg.pivot_radius_mm,
                 dxfattribs={"layer": "VENT_EQUIP"},
             )
-            d_lbl = node.label or "ДК"
-            if node.damper_angle_deg > 0:
-                d_lbl = f"{d_lbl} ({node.damper_angle_deg:.0f} deg)"
-            top_y = max(p[1] for p in corners)
-            msp.add_text(
-                d_lbl,
-                height=LABEL_HEIGHT_MM,
-                dxfattribs={"layer": "VENT_ANNOT", "insert": (cx - dg.half_length_mm, top_y + 55.0)},
-            )
+            if not show_callouts:
+                d_lbl = node.label or "ДК"
+                if node.damper_angle_deg > 0:
+                    d_lbl = f"{d_lbl} ({node.damper_angle_deg:.0f} deg)"
+                top_y = max(p[1] for p in corners)
+                msp.add_text(
+                    d_lbl,
+                    height=LABEL_HEIGHT_MM,
+                    dxfattribs={"layer": "VENT_ANNOT", "insert": (cx - dg.half_length_mm, top_y + 55.0)},
+                )
             continue
 
         if node.node_type == NodeType.FAN:
@@ -386,34 +380,62 @@ def export_project_to_dxf(
             )
             msp.add_line((cx - r, cy - r), (cx + r, cy + r), dxfattribs={"layer": "VENT_EQUIP"})
             msp.add_line((cx - r, cy + r), (cx + r, cy - r), dxfattribs={"layer": "VENT_EQUIP"})
+            if is_auto_end_elbow_90(node, n_inc, root_ids):
+                msp.add_circle((cx, cy), radius=r * 0.65, dxfattribs={"layer": "VENT_EQUIP"})
         elif node.node_type == NodeType.REDUCER:
-            # Переход рисуется трапецией выше; ромб больше не нужен.
             pass
         elif node.node_type == NodeType.ELBOW:
-            # Колено видно на самой трубе; кружок только у «висящего» узла.
-            if incident_count.get(node.id or -1, 0) < 2:
+            if n_inc < 2:
                 msp.add_circle((cx, cy), radius=60.0, dxfattribs={"layer": "VENT_EQUIP"})
         elif node.node_type in (NodeType.JUNCTION, NodeType.CROSS):
             fg = fit_geos.get(node.id) if node.id is not None else None
-            n_inc = incident_count.get(node.id or -1, 0)
             if fg is not None:
-                # Тройник/крестовина: тонкие линии стыков на слое системы
                 joint_attribs = {"layer": layer_of(node.system_id)}
                 for p, q in fg.joints:
                     msp.add_line(to_cad(*_xy(p)), to_cad(*_xy(q)), dxfattribs=joint_attribs)
             elif n_inc < 2:
                 msp.add_circle((cx, cy), radius=60.0, dxfattribs={"layer": "VENT_EQUIP"})
             elif n_inc >= 3:
-                # Фитинг построить не удалось — маленький кружок, как точка на экране
                 msp.add_circle((cx, cy), radius=45.0, dxfattribs={"layer": "VENT_EQUIP"})
         else:
-            msp.add_circle((cx, cy), radius=55.0, dxfattribs={"layer": "VENT_EQUIP"})
+            if is_auto_end_elbow_90(node, n_inc, root_ids):
+                msp.add_circle((cx, cy), radius=90.0, dxfattribs={"layer": "VENT_EQUIP"})
+                msp.add_circle((cx, cy), radius=28.0, dxfattribs={"layer": "VENT_EQUIP"})
+            else:
+                msp.add_circle((cx, cy), radius=55.0, dxfattribs={"layer": "VENT_EQUIP"})
 
-        if node.label:
+        if not show_callouts and node.label:
             msp.add_text(
                 node.label,
                 height=140.0,
                 dxfattribs={"layer": "VENT_ANNOT", "insert": (cx + 180.0, cy + 120.0)},
+            )
+
+    # ---------------------------------------------------------------- сноски по ГОСТ
+    if show_callouts:
+        specs = build_callout_specs(project, catalog_repo, sil_geo)
+        callout_h = 95.0
+        char_w = callout_h * 0.72
+        obstacles = box_obstacle_rects(project, header_pad_mm=240.0)
+        placed = place_callouts(
+            specs,
+            leader_len_mm=260.0,
+            measure_shelf_mm=lambda t: len(t) * char_w + 80.0,
+            row_height_mm=callout_h * 1.45,
+            obstacle_rects=obstacles,
+        )
+        for pc in placed:
+            c0 = to_cad(*pc.p0)
+            c1 = to_cad(*pc.p1)
+            c2 = to_cad(*pc.p2)
+            ins_x, ins_y = to_cad(pc.shelf_left + 30.0, pc.shelf_y)
+            msp.add_lwpolyline([c0, c1, c2], dxfattribs={"layer": "VENT_ANNOT"})
+            msp.add_circle(c0, radius=18.0, dxfattribs={"layer": "VENT_ANNOT"})
+            dxf_txt = pc.text.replace("Ø", "%%c").replace("×", "x")
+            msp.add_text(
+                dxf_txt,
+                height=callout_h,
+                dxfattribs={"layer": "VENT_ANNOT", "insert": (ins_x, ins_y + 22.0)},
             )
 
     doc.saveas(out_path)

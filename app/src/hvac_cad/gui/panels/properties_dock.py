@@ -754,8 +754,20 @@ class PropertiesDock(QDockWidget):
         # Node fields
         self._node_label_edit = QLineEdit()
         self._node_flow_spin = QDoubleSpinBox()
-        self._node_flow_spin.setRange(0.0, 50_000.0)
+        self._node_flow_spin.setRange(0.0, 500_000.0)
+        self._node_flow_spin.setDecimals(0)
+        self._node_flow_spin.setSingleStep(25.0)
         self._node_flow_spin.setSuffix(" м³/ч")
+        self._transit_flow_label = QLabel("0 м³/ч")
+        self._transit_flow_label.setStyleSheet("color: #334155;")
+        self._end_elbow_chk = QCheckBox("Вертикальный отвод 90° (опуск в помещение)")
+        self._end_elbow_chk.setToolTip(
+            "Автоматически устанавливать вертикальный отвод 90° на конце ветки:\n"
+            "• добавляется в спецификацию (КО-У-90-d),\n"
+            "• отображается на плане и в выносной сноске,\n"
+            "• учитывается в местных потерях давления.\n"
+            "Снимите галочку, если труба заканчивается прямым выпуском или заглушкой."
+        )
         # Данные глушителя (только для чтения, берутся из справочника)
         self._sil_info = QLabel("")
         self._sil_info.setWordWrap(True)
@@ -858,7 +870,9 @@ class PropertiesDock(QDockWidget):
         self._form.addRow("Расход участка:", self._seg_flow_spin)
         self._form.addRow("Доп. КМС (ζ):", self._zeta_extra_spin)
         self._form.addRow("Маркировка узла:", self._node_label_edit)
-        self._form.addRow("Расход на узле:", self._node_flow_spin)
+        self._form.addRow("Расход воздуха:", self._node_flow_spin)
+        self._form.addRow("Транзитный расход:", self._transit_flow_label)
+        self._form.addRow("Конец ветки:", self._end_elbow_chk)
         self._form.addRow("Угол отвода:", self._elbow_angle_combo)
         self._form.addRow("Угол закрытия (0°=откр.):", self._damper_angle_spin)
         self._form.addRow("КМС клапана:", self._damper_manual_zeta_chk)
@@ -892,6 +906,8 @@ class PropertiesDock(QDockWidget):
         self._set_box_fields_visible(False, False, False)
         self._set_reducer_fields_visible(False)
         self._set_elbow_damper_fields_visible(False, False)
+        self._show_row(self._transit_flow_label, False)
+        self._show_row(self._end_elbow_chk, False)
         self.setWidget(root)
     def bind_callbacks(self, on_save_segment, on_save_node) -> None:
         self._on_save_segment = on_save_segment
@@ -1067,6 +1083,8 @@ class PropertiesDock(QDockWidget):
             self._header.setText(f"Участок воздуховода #{seg.id or '-'}")
             self._set_duct_fields_visible(True)
             self._set_node_fields_visible(False, show_flow=False)
+            self._show_row(self._transit_flow_label, False)
+            self._show_row(self._end_elbow_chk, False)
             self._set_box_fields_visible(False, False, False)
             self._set_reducer_fields_visible(False)
             self._set_elbow_damper_fields_visible(False, False)
@@ -1121,8 +1139,46 @@ class PropertiesDock(QDockWidget):
             else:
                 self._header.setText(f"Узел сети ({node.node_type.value}) #{node.id or '-'}")
             self._set_duct_fields_visible(False)
-            show_flow = (not is_sil and not is_damper and not is_box) or is_umbrella
+            is_fan = node.node_type == NodeType.FAN
+            is_equip_capacity = is_unit or is_fan
+            root_ids = sc._current_root_ids() if (sc and hasattr(sc, "_current_root_ids")) else set()
+            is_branch_end = (
+                len(incident_ducts) <= 1
+                and node.node_type in (NodeType.OPEN_END, NodeType.TERMINAL)
+                and node.id not in root_ids
+            )
+            is_demand_sink = node.node_type in (NodeType.TERMINAL, NodeType.UMBRELLA) or is_branch_end
+            show_flow = is_equip_capacity or is_demand_sink
+            show_transit = (not show_flow) and len(incident_ducts) >= 1
+            show_end_elbow = (
+                len(incident_ducts) == 1
+                and node.node_type in (NodeType.OPEN_END, NodeType.TERMINAL)
+                and node.id not in root_ids
+            )
+
+            flow_lbl = self._form.labelForField(self._node_flow_spin)
+            if isinstance(flow_lbl, QLabel):
+                if is_equip_capacity:
+                    flow_lbl.setText("Производительность:")
+                    self._node_flow_spin.setToolTip(
+                        "Номинальная (паспортная) производительность установки/вентилятора, м³/ч.\n"
+                        "При аэродинамическом расчёте сравнивается с суммарным расходом веток."
+                    )
+                else:
+                    flow_lbl.setText("Расход воздуха:")
+                    self._node_flow_spin.setToolTip(
+                        "Проектный расход воздуха через данную точку в помещение / из помещения, м³/ч."
+                    )
+
             self._set_node_fields_visible(True, show_flow=show_flow)
+            self._show_row(self._transit_flow_label, show_transit)
+            if show_transit:
+                tr_val = max((float(it.segment.flow_m3h) for it in incident_ducts), default=0.0)
+                self._transit_flow_label.setText(f"{tr_val:.0f} м³/ч (по расчёту сети)")
+            self._show_row(self._end_elbow_chk, show_end_elbow)
+            if show_end_elbow:
+                self._end_elbow_chk.setChecked(bool(getattr(node, "end_elbow_90", True)))
+
             self._set_box_fields_visible(is_box, is_collector or is_umbrella, is_unit, is_erv=is_erv)
             self._node_label_edit.setText(node.label)
             self._node_flow_spin.setValue(node.flow_m3h)
@@ -1255,6 +1311,8 @@ class PropertiesDock(QDockWidget):
             self._header.setText("Ничего не выбрано")
             self._set_reducer_fields_visible(False)
             self._set_elbow_damper_fields_visible(False, False)
+            self._show_row(self._transit_flow_label, False)
+            self._show_row(self._end_elbow_chk, False)
             self._form_widget.setVisible(False)
             self._btn_apply.setVisible(False)
             self._sil_info.setVisible(False)
@@ -1344,8 +1402,10 @@ class PropertiesDock(QDockWidget):
             item = self._current_item
             node = item.node
             node.label = self._node_label_edit.text().strip()
-            if (node.node_type not in (NodeType.SILENCER, NodeType.DAMPER) and not node.is_box) or node.node_type == NodeType.UMBRELLA:
-                node.flow_m3h = self._node_flow_spin.value()
+            if self._node_flow_spin.isVisible():
+                node.flow_m3h = float(self._node_flow_spin.value())
+            if self._end_elbow_chk.isVisible():
+                node.end_elbow_90 = bool(self._end_elbow_chk.isChecked())
             if node.node_type == NodeType.DAMPER:
                 node.damper_angle_deg = float(self._damper_angle_spin.value())
                 if self._damper_manual_zeta_chk.isChecked():
@@ -1395,8 +1455,11 @@ class PropertiesDock(QDockWidget):
             item.refresh_label()
             if self._on_save_node:
                 self._on_save_node(node)
+            sc = item.scene()
+            if sc is not None and hasattr(sc, "_refresh_callouts"):
+                sc._refresh_callouts()
+            item.update()
             if node.node_type in (NodeType.REDUCER, NodeType.DAMPER, NodeType.ELBOW):
-                sc = item.scene()
                 if sc is not None and hasattr(sc, "network_changed"):
                     sc.network_changed.emit()
                 if node.node_type == NodeType.REDUCER:
@@ -1405,7 +1468,6 @@ class PropertiesDock(QDockWidget):
                 else:
                     self.set_selected_item(item)
             if node.is_box:
-                sc = item.scene()
                 if sc is not None and hasattr(sc, "refresh_box_attachments"):
                     sc.refresh_box_attachments(node)
                 item.update()

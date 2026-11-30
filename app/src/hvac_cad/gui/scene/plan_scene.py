@@ -42,9 +42,17 @@ from hvac_cad.domain.enums import (
 from hvac_cad.domain.project_models import (
     DuctSegment,
     NetworkNode,
+    ProjectData,
     UnderlayPlan,
     VentSystem,
     apply_box_defaults,
+)
+from hvac_cad.export.callouts import (
+    box_obstacle_rects,
+    build_callout_specs,
+    find_system_root_ids,
+    is_auto_end_elbow_90,
+    place_callouts,
 )
 from hvac_cad.gui.scene.box_geometry import (
     BOX_TITLES,
@@ -118,6 +126,9 @@ class PlanScene(QGraphicsScene):
         # Оставлено для совместимости с main_window: углы 0/45/90 теперь действуют всегда.
         self.ortho_snap_enabled: bool = True
         self.node_snap_radius_mm: float = 250.0
+        self.show_callouts: bool = True
+        self.has_universal_callouts: bool = True
+        self._root_ids_cache: set[int] | None = None
         self.catalog_repo: CatalogRepository | None = None
         # Underlay state
         self._underlay_plan: UnderlayPlan | None = None
@@ -163,12 +174,14 @@ class PlanScene(QGraphicsScene):
             return
         self._silencer_cache.clear()
         self._reducer_cache.clear()
+        self._root_ids_cache = None
         self.topology_version += 1
         self._incident_index = None
         self._flow_cache = None
         # Сдвиг трассы за переходами Тип 2 (может переместить узлы)
         if self._sync_reducer_shifts():
             self._reducer_cache.clear()
+            self._root_ids_cache = None
             self.topology_version += 1
             self._incident_index = None
             self._flow_cache = None
@@ -185,8 +198,77 @@ class PlanScene(QGraphicsScene):
         for it in ducts:
             it.refresh_label_text()
             it.update()
+        self._refresh_callouts()
         for nit in self._node_items.values():
             nit.update()
+
+    def _current_root_ids(self) -> set[int]:
+        if self._root_ids_cache is None:
+            nodes = [it.node for it in self._node_items.values()]
+            segs = [it.segment for it in self._duct_items.values()]
+            self._root_ids_cache = find_system_root_ids(nodes, segs)
+        return self._root_ids_cache
+
+    def is_node_auto_end_elbow(self, node: NetworkNode) -> bool:
+        """True, если узел является концом ветки в помещении с авто-отводом 90°."""
+        if node.id is None:
+            return False
+        n_inc = len(self.incident_ducts(node.id))
+        return is_auto_end_elbow_90(node, n_inc, self._current_root_ids())
+
+    def set_show_callouts(self, enabled: bool) -> None:
+        """Показать или скрыть выносные сноски ГОСТ на всех элементах плана."""
+        self.show_callouts = bool(enabled)
+        self._refresh_callouts()
+
+    def _refresh_callouts(self) -> None:
+        """Пересчитать и развести без пересечений сноски всех элементов плана."""
+        if self._bulk_loading:
+            return
+        if not self.show_callouts:
+            for nit in self._node_items.values():
+                if nit.node.node_type in BOX_NODE_TYPES:
+                    continue
+                nit.apply_scene_callout(None, "", visible=False)
+            return
+
+        proj = ProjectData(
+            systems=list(self._systems_by_id.values()),
+            nodes=[it.node for it in self._node_items.values()],
+            segments=[it.segment for it in self._duct_items.values()],
+        )
+        specs = build_callout_specs(proj, self.catalog_repo)
+        view_scale = 0.11
+        views = self.views()
+        if views:
+            try:
+                view_scale = max(0.045, min(0.32, float(views[0].transform().m11())))
+            except Exception:
+                view_scale = 0.11
+
+        leader_world = 26.0 / view_scale
+        row_h_world = 16.0 / view_scale
+        obstacles = box_obstacle_rects(proj, header_pad_mm=24.0 / view_scale)
+        placed = place_callouts(
+            specs,
+            leader_len_mm=leader_world,
+            measure_shelf_mm=lambda t: (len(t) * 5.7 + 10.0) / view_scale,
+            row_height_mm=row_h_world,
+            obstacle_rects=obstacles,
+        )
+        placed_by_id = {pc.node_id: pc for pc in placed}
+        for nid, nit in self._node_items.items():
+            if nit.node.node_type in BOX_NODE_TYPES:
+                continue
+            pc = placed_by_id.get(nid)
+            if pc is not None:
+                dx_px = (pc.p1[0] - pc.p0[0]) * view_scale
+                dy_px = (pc.p1[1] - pc.p0[1]) * view_scale
+                nit.apply_scene_callout(pc.p0, pc.text, dx_px, dy_px, visible=True)
+            else:
+                nit.apply_scene_callout(None, "", visible=False)
+                if not nit.node.label:
+                    nit._text.setVisible(False)
     def incident_ducts(self, node_id: int | None) -> list[DuctGraphicsItem]:
         """Все участки, подходящие к узлу."""
         if self._incident_index is None:
@@ -1242,6 +1324,7 @@ class PlanScene(QGraphicsScene):
             x_mm=cx,
             y_mm=cy,
             fan_catalog_id=fan.id,
+            flow_m3h=float(fan.max_flow_m3h or 0.0),
             label=f"{sys_obj.code} ({fan.model_name})",
         )
         if self.on_create_node:
@@ -2160,6 +2243,7 @@ class PlanScene(QGraphicsScene):
         self.bump_topology()
         for n_item in self._node_items.values():
             n_item.refresh_label()
+        self._refresh_callouts()
     def set_render_mode(self, mode: DuctRenderMode) -> None:
         self.render_mode = mode
         for item in self._duct_items.values():
@@ -2317,6 +2401,15 @@ class PlanScene(QGraphicsScene):
         s_xy = (start.x_mm, start.y_mm)
         if self._draw_prev_node is not None:
             p_xy = (self._draw_prev_node.x_mm, self._draw_prev_node.y_mm)
+            if self._draw_prev_node.node_type in BOX_NODE_TYPES and start.id is not None:
+                for dit in self.incident_ducts(start.id):
+                    seg = dit.segment
+                    if seg.start_node_id == self._draw_prev_node.id:
+                        p_xy, _ = segment_end_points(self._draw_prev_node, start, seg.start_port, seg.end_port)
+                        break
+                    if seg.end_node_id == self._draw_prev_node.id:
+                        _, p_xy = segment_end_points(start, self._draw_prev_node, seg.start_port, seg.end_port)
+                        break
             x, y = snap_continuation_point(p_xy, s_xy, (x, y))
         else:
             x, y = snap_ortho_angle(s_xy, (x, y), step_deg=15.0)
@@ -2326,12 +2419,18 @@ class PlanScene(QGraphicsScene):
             dist = math.hypot(dx, dy)
             if dist > 1e-6:
                 ux, uy = dx / dist, dy / dist
-                if abs(uy) < 1e-4 or abs(ux) < 1e-4:
-                    x, y = snap_to_grid(x, y, self.grid_step_mm)
+                if abs(uy) < 1e-4:
+                    # Строго горизонтальная труба: привязываем к сетке только X, сохраняя точный Y старта
+                    x = snap_to_grid(x, 0.0, self.grid_step_mm)[0]
+                    y = s_xy[1]
+                elif abs(ux) < 1e-4:
+                    # Строго вертикальная труба: привязываем к сетке только Y, сохраняя точный X старта
+                    x = s_xy[0]
+                    y = snap_to_grid(0.0, y, self.grid_step_mm)[1]
                 else:
-                    snapped_dist = round(dist / 50.0) * 50.0
-                    x = round(s_xy[0] + ux * snapped_dist, 2)
-                    y = round(s_xy[1] + uy * snapped_dist, 2)
+                    snapped_dist = round(dist / self.grid_step_mm) * self.grid_step_mm
+                    x = round(s_xy[0] + ux * snapped_dist, 4)
+                    y = round(s_xy[1] + uy * snapped_dist, 4)
         return (x, y, None)
     def _resolve_target(self, scene_pos: QPointF, sys_obj: VentSystem) -> _Target:
         """Куда придёт труба: на бокс (с учётом патрубка) или в обычную точку трассы."""
@@ -2697,6 +2796,8 @@ class PlanScene(QGraphicsScene):
                 existing_fan = None
             if existing_fan is not None:
                 existing_fan.fan_catalog_id = fan.id
+                if existing_fan.flow_m3h <= 0 and fan.max_flow_m3h > 0:
+                    existing_fan.flow_m3h = float(fan.max_flow_m3h)
                 existing_fan.label = f"{sys_obj.code} ({fan.model_name})"
                 if self.on_update_node:
                     self.on_update_node(existing_fan)
@@ -2708,6 +2809,7 @@ class PlanScene(QGraphicsScene):
                     x_mm=x_mm,
                     y_mm=y_mm,
                     fan_catalog_id=fan.id,
+                    flow_m3h=float(fan.max_flow_m3h or 0.0),
                     label=f"{sys_obj.code} ({fan.model_name})",
                 )
                 if self.on_create_node:

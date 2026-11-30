@@ -51,6 +51,7 @@ _NODE_COLUMNS: tuple[str, ...] = (
     "reducer_type",
     "reducer_flat_side",
     "damper_angle_deg",
+    "end_elbow_90",
 )
 _NODE_INSERT_SQL = (
     "INSERT INTO network_nodes ("
@@ -120,6 +121,7 @@ def _node_values(node: NetworkNode) -> tuple:
         _enum_value(node.reducer_type),
         _enum_value(node.reducer_flat_side),
         node.damper_angle_deg,
+        1 if node.end_elbow_90 else 0,
     )
 def _segment_values(seg: DuctSegment) -> tuple:
     return (
@@ -478,6 +480,7 @@ class ProjectRepository:
             reducer_type=ReducerType(r["reducer_type"]),
             reducer_flat_side=ReducerFlatSide(r["reducer_flat_side"]),
             damper_angle_deg=r["damper_angle_deg"],
+            end_elbow_90=bool(r["end_elbow_90"]) if "end_elbow_90" in r.keys() else True,
         )
     @staticmethod
     def _row_to_segment(r: sqlite3.Row) -> DuctSegment:

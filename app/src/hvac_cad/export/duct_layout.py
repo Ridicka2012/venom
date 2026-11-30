@@ -169,10 +169,15 @@ def _rect_lines(x0: float, y0: float, x1: float, y1: float) -> list[tuple[Point,
 
 
 def _box_title_text(node: NetworkNode) -> str:
-    """Надпись над боксом: метка или название, у ПВУ ещё КПД рекуперации, у зонта — размер и расход."""
+    """Надпись над боксом: метка или название, производительность, КПД рекуперации, размер зонта."""
     text = node.label or BOX_TITLES.get(node.node_type, "")
     if node.node_type == NodeType.ERV:
+        if node.flow_m3h > 0:
+            text += f"  L={node.flow_m3h:g} м³/ч"
         text += f"  η={node.recovery_eff_pct:g} %"
+    elif node.node_type == NodeType.SUPPLY_UNIT:
+        if node.flow_m3h > 0:
+            text += f"  L={node.flow_m3h:g} м³/ч"
     elif node.node_type == NodeType.UMBRELLA:
         w, h = box_size(node)
         text += f" ({w:.0f}×{h:.0f})"
@@ -196,7 +201,7 @@ def build_box_layout(node: NetworkNode) -> BoxLayout | None:
     labels: list[BoxLabel] = []
 
     # Заголовок: у items.py привязан к левому верхнему углу бокса
-    title_room = max(w * 1.4, 900.0) if node.node_type == NodeType.UMBRELLA else w * 0.60
+    title_room = max(w * 1.4, 900.0) if node.node_type in (NodeType.UMBRELLA, NodeType.ERV, NodeType.SUPPLY_UNIT) else w * 0.80
     labels.append(BoxLabel(_box_title_text(node), (x0, y0), "left", title_room))
 
     if node.node_type == NodeType.COLLECTOR:

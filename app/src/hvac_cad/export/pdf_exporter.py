@@ -17,6 +17,14 @@ from hvac_cad.gui.scene.geometry import damper_half_length_mm
 from hvac_cad.db.catalog_repo import CatalogRepository
 from hvac_cad.domain.enums import BOX_NODE_TYPES, DuctRenderMode, NodeType, SystemType
 from hvac_cad.domain.project_models import NetworkNode, ProjectData, VentSystem
+from hvac_cad.export.callouts import (
+    PlacedCallout,
+    box_obstacle_rects,
+    build_callout_specs,
+    find_system_root_ids,
+    is_auto_end_elbow_90,
+    place_callouts,
+)
 from hvac_cad.export.duct_layout import (
     DuctLayout,
     build_box_layout,
@@ -130,8 +138,8 @@ def _compute_world_bounds(
         return (0.0, 0.0, 10000.0, 8000.0)
     min_x, max_x = min(xs), max(xs)
     min_y, max_y = min(ys), max(ys)
-    pad_x = max(600.0, (max_x - min_x) * 0.05)
-    pad_y = max(600.0, (max_y - min_y) * 0.05)
+    pad_x = max(900.0, (max_x - min_x) * 0.09)
+    pad_y = max(750.0, (max_y - min_y) * 0.08)
     w = max(1000.0, (max_x - min_x) + 2 * pad_x)
     h = max(1000.0, (max_y - min_y) + 2 * pad_y)
     return (min_x - pad_x, min_y - pad_y, w, h)
@@ -226,14 +234,7 @@ def _single_line_points(
     """Концы участка для однолинейного режима: у бокса — на его краю, у глушителя и перехода — обрезанные."""
     sn = nodes_by_id.get(seg.start_node_id)
     en = nodes_by_id.get(seg.end_node_id)
-    if (
-        sn is not None
-        and en is not None
-        and (sn.node_type in BOX_NODE_TYPES or en.node_type in BOX_NODE_TYPES)
-    ):
-        pts = segment_end_points(sn, en, seg.start_port, seg.end_port)
-    else:
-        pts = sil_geo.trimmed_points(seg)
+    pts = sil_geo.trimmed_points(seg)
     pts = _trim_for_reducers(seg, pts, red_by_node or {})
     if pts is None:
         return None
@@ -424,8 +425,9 @@ def _draw_silencer_pdf(
     tf: _PlanTransform,
     col,
     font_bold: str,
+    show_inline_label: bool = False,
 ) -> None:
-    """Шумоглушитель: прямоугольник с фланцами и двумя перегородками, подпись сверху."""
+    """Шумоглушитель: прямоугольник с фланцами и двумя перегородками."""
     corners = [tf.to_sheet_mm(px, py) for px, py in sil_geo.corners(node)]
     c.saveState()
     path = _pdf_poly_path(c, corners, True)
@@ -445,11 +447,12 @@ def _draw_silencer_pdf(
         p1 = tf.to_sheet_mm(ax, ay)
         p2 = tf.to_sheet_mm(bx, by)
         c.line(p1[0] * mm, p1[1] * mm, p2[0] * mm, p2[1] * mm)
-    nx, _ny = tf.to_sheet_mm(node.x_mm, node.y_mm)
-    top = max(p[1] for p in corners)
-    c.setFillColor(colors.black)
-    c.setFont(font_bold, 5.5)
-    c.drawCentredString(nx * mm, (top + 1.2) * mm, sil_geo.label_text(node))
+    if show_inline_label:
+        nx, _ny = tf.to_sheet_mm(node.x_mm, node.y_mm)
+        top = max(p[1] for p in corners)
+        c.setFillColor(colors.black)
+        c.setFont(font_bold, 5.5)
+        c.drawCentredString(nx * mm, (top + 1.2) * mm, sil_geo.label_text(node))
     c.restoreState()
 
 
@@ -501,18 +504,22 @@ def _draw_fitting_pdf(
     c.restoreState()
 
 
-def _draw_reducer_callout_pdf(
+def _draw_placed_callout_pdf(
     c: Canvas,
-    g: ReducerGeometry,
+    pc: PlacedCallout,
     tf: _PlanTransform,
     font_bold: str,
+    size_pt: float = 4.8,
 ) -> None:
-    """Сноска перехода: тонкая линия 45°, полка и подпись «Переход Ø…/Ø…»."""
-    text = reducer_callout_text(g)
-    size_pt = 5.0
-    text_w = c.stringWidth(text, font_bold, size_pt) / mm
-    p0, p1, p2 = _callout_sheet_points(g, tf, text_w)
+    """Единая сноска по ГОСТ Р 21.101: точка на контуре, линия-выноска и полка с текстом."""
+    p0 = tf.to_sheet_mm(*pc.p0)
+    p1 = tf.to_sheet_mm(*pc.p1)
+    p2 = tf.to_sheet_mm(*pc.p2)
+    tx, ty = tf.to_sheet_mm(pc.shelf_left, pc.shelf_y)
+    text_w = c.stringWidth(pc.text, font_bold, size_pt) / mm
     c.saveState()
+    c.setFillColor(colors.Color(1.0, 1.0, 1.0, alpha=0.82))
+    c.rect((tx + 0.2) * mm, (ty + 0.3) * mm, (text_w + 0.8) * mm, 2.1 * mm, stroke=0, fill=1)
     c.setStrokeColor(colors.black)
     c.setFillColor(colors.black)
     c.setLineWidth(0.2 * mm)
@@ -520,7 +527,7 @@ def _draw_reducer_callout_pdf(
     c.line(p1[0] * mm, p1[1] * mm, p2[0] * mm, p2[1] * mm)
     c.circle(p0[0] * mm, p0[1] * mm, 0.35 * mm, stroke=0, fill=1)
     c.setFont(font_bold, size_pt)
-    c.drawString((p1[0] + 0.5) * mm, (p1[1] + 0.6) * mm, text)
+    c.drawString((tx + 0.45) * mm, (ty + 0.55) * mm, pc.text)
     c.restoreState()
 
 
@@ -643,6 +650,8 @@ def _draw_plan_vector_pdf(
     font_reg: str,
     font_bold: str,
     sil_geo: SilencerGeometry,
+    catalog_repo: CatalogRepository | None = None,
+    show_callouts: bool = True,
 ) -> None:
     """Draw underlay, ducts, GOST equipment symbols, and callouts onto PDF canvas."""
     c.saveState()
@@ -738,6 +747,7 @@ def _draw_plan_vector_pdf(
         _draw_reducer_pdf(c, g, tf, rcol, single_line, min_d_mm)
 
     # 3. Узлы (символы ГОСТ и подписи)
+    root_ids = find_system_root_ids(project.nodes, project.segments)
     for node in project.nodes:
         if node.node_type in BOX_NODE_TYPES:
             box_col = colors.HexColor(_box_color_hex(node, systems_by_id))
@@ -745,7 +755,7 @@ def _draw_plan_vector_pdf(
             continue
         col = colors.HexColor(_system_color_hex(systems_by_id.get(node.system_id)))
         if node.node_type == NodeType.SILENCER:
-            _draw_silencer_pdf(c, node, sil_geo, tf, col, font_bold)
+            _draw_silencer_pdf(c, node, sil_geo, tf, col, font_bold, show_inline_label=not show_callouts)
             continue
         if node.node_type == NodeType.DAMPER:
             dg = build_damper_layout(node, project, single_line)
@@ -772,14 +782,16 @@ def _draw_plan_vector_pdf(
             pr_sheet = max(0.45, dg.pivot_radius_mm * tf.scale_mm_per_world_mm)
             c.setFillColor(colors.white)
             c.circle(pcx * mm, pcy * mm, pr_sheet * mm, stroke=1, fill=1)
-            d_lbl = node.label or "ДК"
-            if node.damper_angle_deg > 0:
-                d_lbl = f"{d_lbl}: {node.damper_angle_deg:.0f}°"
-            c.setFillColor(colors.black)
-            c.setFont(font_bold, 5.5)
-            c.drawString((pcx + 2.2) * mm, (pcy + 2.2) * mm, d_lbl)
+            if not show_callouts:
+                d_lbl = node.label or "ДК"
+                if node.damper_angle_deg > 0:
+                    d_lbl = f"{d_lbl}: {node.damper_angle_deg:.0f}°"
+                c.setFillColor(colors.black)
+                c.setFont(font_bold, 5.5)
+                c.drawString((pcx + 2.2) * mm, (pcy + 2.2) * mm, d_lbl)
             continue
         nx, ny = tf.to_sheet_mm(node.x_mm, node.y_mm)
+        n_inc = incident.get(node.id, 0)
         c.setStrokeColor(col)
         c.setLineWidth(0.35 * mm)
         if node.node_type == NodeType.FAN:
@@ -799,6 +811,8 @@ def _draw_plan_vector_pdf(
             c.rect((nx - r) * mm, (ny - r) * mm, 2 * r * mm, 2 * r * mm, stroke=1, fill=1)
             c.line((nx - r) * mm, (ny - r) * mm, (nx + r) * mm, (ny + r) * mm)
             c.line((nx - r) * mm, (ny + r) * mm, (nx + r) * mm, (ny - r) * mm)
+            if is_auto_end_elbow_90(node, n_inc, root_ids):
+                c.circle(nx * mm, ny * mm, (r * 0.65) * mm, stroke=1, fill=0)
         elif node.node_type == NodeType.REDUCER:
             pass  # переход нарисован трапецией (см. шаг 2б)
         elif node.node_type == NodeType.ELBOW:
@@ -807,16 +821,23 @@ def _draw_plan_vector_pdf(
             fg = fit_geos.get(node.id)
             if fg is not None:
                 _draw_fitting_pdf(c, fg, tf, col, single_line)
-            elif incident.get(node.id, 0) >= 3:
-                # Фитинг построить не удалось — маленькая точка, как на экране
+            elif n_inc >= 3:
                 c.setFillColor(col)
                 c.circle(nx * mm, ny * mm, 0.8 * mm, stroke=1, fill=1)
-        elif incident.get(node.id, 0) <= 1:
-            # Точка только на свободном конце трубы; посреди трубы кружков нет.
-            c.setFillColor(col)
-            c.circle(nx * mm, ny * mm, 0.8 * mm, stroke=1, fill=1)
+        elif n_inc <= 1:
+            if is_auto_end_elbow_90(node, n_inc, root_ids):
+                # Обозначение вертикального отвода 90° (опуск/подъём воздуховода в плане по ГОСТ 21.602)
+                c.setFillColor(colors.white)
+                c.circle(nx * mm, ny * mm, 1.35 * mm, stroke=1, fill=1)
+                c.setFillColor(col)
+                c.circle(nx * mm, ny * mm, 0.48 * mm, stroke=0, fill=1)
+            else:
+                c.setFillColor(col)
+                c.circle(nx * mm, ny * mm, 0.8 * mm, stroke=1, fill=1)
 
-        if node.label or (node.node_type == NodeType.TERMINAL and node.flow_m3h > 0):
+        if not show_callouts and (
+            node.label or (node.node_type == NodeType.TERMINAL and node.flow_m3h > 0)
+        ):
             txt = node.label or "ВРУ"
             if node.node_type == NodeType.TERMINAL and node.flow_m3h > 0:
                 txt = f"{txt}: {node.flow_m3h:.0f} м³/ч"
@@ -825,9 +846,22 @@ def _draw_plan_vector_pdf(
             y_off = 3.2 if node.node_type == NodeType.FAN else -3.6
             c.drawString((nx + 2.8) * mm, (ny + y_off) * mm, txt)
 
-    # 4. Сноски переходов (поверх всего)
-    for g in red_geos:
-        _draw_reducer_callout_pdf(c, g, tf, font_bold)
+    # 4. Выносные сноски по ГОСТ на все элементы кроме воздуховодов
+    if show_callouts and tf.scale_mm_per_world_mm > 1e-6:
+        callout_pt = 4.8
+        specs = build_callout_specs(project, catalog_repo, sil_geo)
+        leader_world = 4.5 / tf.scale_mm_per_world_mm
+        row_h_world = 2.9 / tf.scale_mm_per_world_mm
+        obstacles = box_obstacle_rects(project, header_pad_mm=4.2 / tf.scale_mm_per_world_mm)
+        placed = place_callouts(
+            specs,
+            leader_world,
+            lambda t: (c.stringWidth(t, font_bold, callout_pt) / mm + 1.0) / tf.scale_mm_per_world_mm,
+            row_h_world,
+            obstacles,
+        )
+        for pc in placed:
+            _draw_placed_callout_pdf(c, pc, tf, font_bold, callout_pt)
     c.restoreState()
 
 
@@ -835,6 +869,7 @@ def export_project_to_pdf(
     project: ProjectData,
     output_pdf_path: str | Path,
     catalog_repo: CatalogRepository | None = None,
+    show_callouts: bool = True,
 ) -> Path:
     """Generate vector GOST PDF drawing (1 or 2 sheets depending on table size)."""
     out_path = Path(output_pdf_path)
@@ -873,7 +908,7 @@ def export_project_to_pdf(
 
     reserve_right = right_col_w + 4.0 if not overflow_to_sheet2 else 0.0
     tf = _build_plan_transform(project, geom, reserve_right_col_mm=reserve_right, sil_geo=sil_geo)
-    _draw_plan_vector_pdf(c, project, tf, font_reg, font_bold, sil_geo)
+    _draw_plan_vector_pdf(c, project, tf, font_reg, font_bold, sil_geo, catalog_repo, show_callouts)
 
     if not overflow_to_sheet2:
         table_x = geom.stamp_left_mm
@@ -986,6 +1021,7 @@ def export_project_to_png(
     output_png_path: str | Path,
     catalog_repo: CatalogRepository | None = None,
     dpi: int = 200,
+    show_callouts: bool = True,
 ) -> Path:
     """Render Sheet 1 directly to a high-resolution PNG image using Pillow (zero system deps)."""
     out_path = Path(output_png_path)
@@ -1079,14 +1115,15 @@ def export_project_to_png(
             draw.line([to_px(ax, ay), to_px(bx, by)], fill=col_hex, width=w_main)
         for (ax, ay), (bx, by) in sil_geo.baffle_lines(node):
             draw.line([to_px(ax, ay), to_px(bx, by)], fill=col_hex, width=w_thin)
-        cx, _cy = to_px(node.x_mm, node.y_mm)
-        top_y = min(p[1] for p in pts)
-        text = sil_geo.label_text(node)
-        bbox = draw.textbbox((0, 0), text, font=font_bold)
-        tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
-        tx, ty = cx - tw / 2.0, top_y - th - 4.0
-        draw.rectangle([tx - 2, ty - 1, tx + tw + 2, ty + th + 3], fill=(255, 255, 255, 220))
-        draw.text((tx, ty), text, fill="#000000", font=font_bold)
+        if not show_callouts:
+            cx, _cy = to_px(node.x_mm, node.y_mm)
+            top_y = min(p[1] for p in pts)
+            text = sil_geo.label_text(node)
+            bbox = draw.textbbox((0, 0), text, font=font_bold)
+            tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
+            tx, ty = cx - tw / 2.0, top_y - th - 4.0
+            draw.rectangle([tx - 2, ty - 1, tx + tw + 2, ty + th + 3], fill=(255, 255, 255, 220))
+            draw.text((tx, ty), text, fill="#000000", font=font_bold)
 
     def draw_box_png(node: NetworkNode, col_hex: str) -> None:
         lay = build_box_layout(node)
@@ -1182,22 +1219,25 @@ def export_project_to_png(
         for p, q in _fitting_joint_lines(g, tf.scale_mm_per_world_mm, single_line):
             draw.line([to_px(*p), to_px(*q)], fill=col_hex, width=w_joint)
 
-    def draw_reducer_callout_png(g: ReducerGeometry) -> None:
-        text = reducer_callout_text(g)
-        bb = draw.textbbox((0, 0), text, font=font_callout)
+    def draw_placed_callout_png(pc: PlacedCallout) -> None:
+        bb = draw.textbbox((0, 0), pc.text, font=font_callout)
         tw_px = bb[2] - bb[0]
         th_px = bb[3] - bb[1]
-        p0s, p1s, p2s = _callout_sheet_points(g, tf, tw_px / px_per_mm)
-        p0 = mm_to_px_xy(*p0s)
-        p1 = mm_to_px_xy(*p1s)
-        p2 = mm_to_px_xy(*p2s)
+        p0 = to_px(*pc.p0)
+        p1 = to_px(*pc.p1)
+        p2 = to_px(*pc.p2)
+        sx, sy = to_px(pc.shelf_left, pc.shelf_y)
+        tx = sx + 0.45 * px_per_mm
+        ty = sy - th_px - 0.55 * px_per_mm
+        draw.rectangle(
+            [tx - 2, ty - 1, tx + tw_px + 3, sy - 1],
+            fill=(255, 255, 255, 215),
+        )
         w_thin = max(1, int(0.2 * px_per_mm))
         draw.line([p0, p1, p2], fill="#000000", width=w_thin)
         rr = max(2.0, 0.35 * px_per_mm)
         draw.ellipse([p0[0] - rr, p0[1] - rr, p0[0] + rr, p0[1] + rr], fill="#000000")
-        tx = p1[0] + 0.5 * px_per_mm
-        ty = p1[1] - th_px - 0.6 * px_per_mm
-        draw.text((tx, ty - bb[1]), text, fill="#000000", font=font_callout)
+        draw.text((tx, ty - bb[1]), pc.text, fill="#000000", font=font_callout)
 
     min_d_mm = MIN_DUCT_SHEET_WIDTH_MM / tf.scale_mm_per_world_mm
     layouts = build_duct_layouts(project, sil_geo, min_d_mm)
@@ -1263,6 +1303,7 @@ def export_project_to_png(
         rcol_hex = _system_color_hex(systems_by_id.get(rn.system_id) if rn is not None else None)
         draw_reducer_png(g, rcol_hex, single_line, min_d_mm)
 
+    root_ids = find_system_root_ids(project.nodes, project.segments)
     for node in project.nodes:
         if node.node_type in BOX_NODE_TYPES:
             draw_box_png(node, _box_color_hex(node, systems_by_id))
@@ -1281,16 +1322,18 @@ def export_project_to_png(
             pcx, pcy = to_px(*dg.pivot_center)
             pr_px = max(2.5, dg.pivot_radius_mm * tf.scale_mm_per_world_mm * px_per_mm)
             draw.ellipse([pcx - pr_px, pcy - pr_px, pcx + pr_px, pcy + pr_px], fill="#FFFFFF", outline=col_hex, width=2)
-            d_lbl = node.label or "ДК"
-            if node.damper_angle_deg > 0:
-                d_lbl = f"{d_lbl}: {node.damper_angle_deg:.0f}°"
-            tx = pcx + 2.2 * px_per_mm
-            ty = pcy - 4.5 * px_per_mm
-            bbox = draw.textbbox((tx, ty), d_lbl, font=font_bold)
-            draw.rectangle([bbox[0] - 2, bbox[1] - 1, bbox[2] + 2, bbox[3] + 1], fill=(255, 255, 255, 220))
-            draw.text((tx, ty), d_lbl, fill="#000000", font=font_bold)
+            if not show_callouts:
+                d_lbl = node.label or "ДК"
+                if node.damper_angle_deg > 0:
+                    d_lbl = f"{d_lbl}: {node.damper_angle_deg:.0f}°"
+                tx = pcx + 2.2 * px_per_mm
+                ty = pcy - 4.5 * px_per_mm
+                bbox = draw.textbbox((tx, ty), d_lbl, font=font_bold)
+                draw.rectangle([bbox[0] - 2, bbox[1] - 1, bbox[2] + 2, bbox[3] + 1], fill=(255, 255, 255, 220))
+                draw.text((tx, ty), d_lbl, fill="#000000", font=font_bold)
             continue
         nx, ny = to_px(node.x_mm, node.y_mm)
+        n_inc = incident.get(node.id, 0)
         if node.node_type == NodeType.FAN:
             r = 2.6 * px_per_mm
             draw.ellipse([nx - r, ny - r, nx + r, ny + r], fill="#FFFFFF", outline=col_hex, width=2)
@@ -1303,6 +1346,9 @@ def export_project_to_png(
             draw.rectangle([nx - r, ny - r, nx + r, ny + r], fill="#FFFFFF", outline=col_hex, width=2)
             draw.line([(nx - r, ny - r), (nx + r, ny + r)], fill=col_hex, width=2)
             draw.line([(nx - r, ny + r), (nx + r, ny - r)], fill=col_hex, width=2)
+            if is_auto_end_elbow_90(node, n_inc, root_ids):
+                ri = r * 0.65
+                draw.ellipse([nx - ri, ny - ri, nx + ri, ny + ri], outline=col_hex, width=2)
         elif node.node_type == NodeType.REDUCER:
             pass  # переход нарисован трапецией
         elif node.node_type == NodeType.ELBOW:
@@ -1311,16 +1357,22 @@ def export_project_to_png(
             fg = fit_geos.get(node.id)
             if fg is not None:
                 draw_fitting_png(fg, col_hex, single_line)
-            elif incident.get(node.id, 0) >= 3:
-                # Фитинг построить не удалось — маленькая точка, как на экране
+            elif n_inc >= 3:
                 r = 0.8 * px_per_mm
                 draw.ellipse([nx - r, ny - r, nx + r, ny + r], fill=col_hex)
-        elif incident.get(node.id, 0) <= 1:
-            # Точка только на свободном конце трубы; посреди трубы кружков нет.
-            r = 0.8 * px_per_mm
-            draw.ellipse([nx - r, ny - r, nx + r, ny + r], fill=col_hex)
+        elif n_inc <= 1:
+            if is_auto_end_elbow_90(node, n_inc, root_ids):
+                r_out = 1.35 * px_per_mm
+                r_in = 0.48 * px_per_mm
+                draw.ellipse([nx - r_out, ny - r_out, nx + r_out, ny + r_out], fill="#FFFFFF", outline=col_hex, width=2)
+                draw.ellipse([nx - r_in, ny - r_in, nx + r_in, ny + r_in], fill=col_hex)
+            else:
+                r = 0.8 * px_per_mm
+                draw.ellipse([nx - r, ny - r, nx + r, ny + r], fill=col_hex)
 
-        if node.label or (node.node_type == NodeType.TERMINAL and node.flow_m3h > 0):
+        if not show_callouts and (
+            node.label or (node.node_type == NodeType.TERMINAL and node.flow_m3h > 0)
+        ):
             txt = node.label or "ВРУ"
             if node.node_type == NodeType.TERMINAL and node.flow_m3h > 0:
                 txt = f"{txt}: {node.flow_m3h:.0f} м³/ч"
@@ -1331,9 +1383,20 @@ def export_project_to_png(
             draw.rectangle([bbox[0] - 2, bbox[1] - 1, bbox[2] + 2, bbox[3] + 1], fill=(255, 255, 255, 220))
             draw.text((tx, ty), txt, fill="#000000", font=font_bold)
 
-    # Сноски переходов (поверх всего)
-    for g in red_geos:
-        draw_reducer_callout_png(g)
+    # Выносные сноски по ГОСТ на все элементы кроме воздуховодов
+    if show_callouts and tf.scale_mm_per_world_mm > 1e-6:
+        specs = build_callout_specs(project, catalog_repo, sil_geo)
+        leader_world = 4.5 / tf.scale_mm_per_world_mm
+        row_h_world = 2.9 / tf.scale_mm_per_world_mm
+        obstacles = box_obstacle_rects(project, header_pad_mm=4.2 / tf.scale_mm_per_world_mm)
+
+        def measure_shelf_png(t: str) -> float:
+            bb = draw.textbbox((0, 0), t, font=font_callout)
+            return ((bb[2] - bb[0]) / px_per_mm + 1.0) / tf.scale_mm_per_world_mm
+
+        placed = place_callouts(specs, leader_world, measure_shelf_png, row_h_world, obstacles)
+        for pc in placed:
+            draw_placed_callout_png(pc)
 
     # 3. Title block (185 x 55 mm)
     sl, st = mm_to_px_xy(geom.stamp_left_mm, geom.stamp_bottom_mm + STAMP_HEIGHT_MM)

@@ -9,8 +9,9 @@ import math
 from collections import defaultdict
 
 from hvac_cad.domain.catalog_models import SilencerCatalogItem
-from hvac_cad.domain.enums import NodeType
+from hvac_cad.domain.enums import BOX_NODE_TYPES, NodeType
 from hvac_cad.domain.project_models import DuctSegment, NetworkNode
+from hvac_cad.gui.scene.box_geometry import segment_end_points
 
 Point = tuple[float, float]
 
@@ -57,16 +58,44 @@ class SilencerGeometry:
             return 0.0
         return self.dims(node)[0] / 2.0
 
+    def _seg_points(self, seg: DuctSegment) -> tuple[Point, Point] | None:
+        """Фактические концы участка (у оборудования — точка патрубка/края бокса)."""
+        n1 = self.nodes_by_id.get(seg.start_node_id)
+        n2 = self.nodes_by_id.get(seg.end_node_id)
+        if n1 is None or n2 is None:
+            return None
+        if n1.node_type in BOX_NODE_TYPES or n2.node_type in BOX_NODE_TYPES:
+            return segment_end_points(n1, n2, seg.start_port, seg.end_port)
+        return ((n1.x_mm, n1.y_mm), (n2.x_mm, n2.y_mm))
+
     def axis(self, node: NetworkNode) -> Point:
-        """Единичный вектор вдоль трубы."""
+        """Единичный вектор вдоль трубы (с учётом патрубков ПВУ/установок и боксов)."""
         adj = self._segs_by_node.get(node.id) if node.id is not None else None
         if adj:
-            seg = adj[0]
-            other_id = seg.end_node_id if seg.start_node_id == node.id else seg.start_node_id
-            other = self.nodes_by_id.get(other_id)
-            if other is not None:
-                dx = other.x_mm - node.x_mm
-                dy = other.y_mm - node.y_mm
+            # Предпочитаем соседний участок, не упирающийся в односторонний переход
+            ordered = sorted(
+                adj,
+                key=lambda s: (
+                    1
+                    if (
+                        (other := self.nodes_by_id.get(s.end_node_id if s.start_node_id == node.id else s.start_node_id))
+                        is not None
+                        and other.node_type == NodeType.REDUCER
+                        and str(getattr(other.reducer_type, "value", other.reducer_type)).lower() == "side"
+                    )
+                    else 0
+                ),
+            )
+            for seg in ordered:
+                pts = self._seg_points(seg)
+                if pts is None:
+                    continue
+                p_start, p_end = pts
+                my_pt, other_pt = (
+                    (p_start, p_end) if seg.start_node_id == node.id else (p_end, p_start)
+                )
+                dx = other_pt[0] - my_pt[0]
+                dy = other_pt[1] - my_pt[1]
                 norm = math.hypot(dx, dy)
                 if norm > 1e-6:
                     return (dx / norm, dy / norm)
@@ -120,23 +149,25 @@ class SilencerGeometry:
         """Концы трубы без зоны глушителей; None, если рисовать нечего."""
         n1 = self.nodes_by_id.get(seg.start_node_id)
         n2 = self.nodes_by_id.get(seg.end_node_id)
-        if n1 is None or n2 is None:
+        pts = self._seg_points(seg)
+        if n1 is None or n2 is None or pts is None:
             return None
-        dx = n2.x_mm - n1.x_mm
-        dy = n2.y_mm - n1.y_mm
+        (x1, y1), (x2, y2) = pts
+        dx = x2 - x1
+        dy = y2 - y1
         length = math.hypot(dx, dy)
         t1 = self.half_length(n1)
         t2 = self.half_length(n2)
         if length <= 1e-6:
-            return ((n1.x_mm, n1.y_mm), (n2.x_mm, n2.y_mm)) if t1 + t2 == 0 else None
+            return ((x1, y1), (x2, y2)) if t1 + t2 == 0 else None
         t1 = min(t1, length * 0.9)
         t2 = min(t2, length * 0.9)
         if t1 + t2 >= length:
             return None
         ux, uy = dx / length, dy / length
         return (
-            (n1.x_mm + ux * t1, n1.y_mm + uy * t1),
-            (n2.x_mm - ux * t2, n2.y_mm - uy * t2),
+            (x1 + ux * t1, y1 + uy * t1),
+            (x2 - ux * t2, y2 - uy * t2),
         )
 
 

@@ -104,7 +104,8 @@ CREATE TABLE IF NOT EXISTS network_nodes (
     reducer_type TEXT NOT NULL DEFAULT 'central' CHECK (reducer_type IN ('central', 'side')),
     reducer_flat_side TEXT NOT NULL DEFAULT 'left' CHECK (reducer_flat_side IN ('left', 'right')),
     damper_angle_deg REAL NOT NULL DEFAULT 0.0
-        CHECK (damper_angle_deg >= 0 AND damper_angle_deg <= 90)
+        CHECK (damper_angle_deg >= 0 AND damper_angle_deg <= 90),
+    end_elbow_90 INTEGER NOT NULL DEFAULT 1 CHECK (end_elbow_90 IN (0, 1))
 );
 CREATE INDEX IF NOT EXISTS idx_network_nodes_system
     ON network_nodes (system_id);
@@ -150,6 +151,12 @@ def init_project_schema(conn: sqlite3.Connection) -> None:
     if found is not None and found != PROJECT_SCHEMA_VERSION:
         raise ProjectSchemaVersionError(found, PROJECT_SCHEMA_VERSION)
     conn.executescript(PROJECT_DDL)
+    cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(network_nodes)").fetchall()}
+    if "end_elbow_90" not in cols:
+        conn.execute(
+            "ALTER TABLE network_nodes ADD COLUMN end_elbow_90 INTEGER NOT NULL DEFAULT 1 "
+            "CHECK (end_elbow_90 IN (0, 1))"
+        )
     cur = conn.execute(
         "SELECT version FROM schema_version WHERE version = ?",
         (PROJECT_SCHEMA_VERSION,),

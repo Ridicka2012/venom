@@ -42,6 +42,7 @@ class ExportDialog(QDialog):
         project_repo: ProjectRepository,
         catalog_repo: CatalogRepository,
         parent=None,
+        show_callouts: bool = True,
     ) -> None:
         super().__init__(parent)
         self.project_repo = project_repo
@@ -70,6 +71,8 @@ class ExportDialog(QDialog):
 
         self._overflow_chk = QCheckBox("Переносить большие таблицы на Лист 2 (для А3)")
         self._overflow_chk.setChecked(meta.allow_table_overflow_sheet)
+        self._show_callouts_chk = QCheckBox("Отображать выносные сноски ГОСТ на элементах плана")
+        self._show_callouts_chk.setChecked(bool(show_callouts))
 
         form.addRow("Шифр проекта:", self._code_edit)
         form.addRow("Наименование проекта:", self._name_edit)
@@ -79,6 +82,7 @@ class ExportDialog(QDialog):
         form.addRow("Проверил:", self._checker_edit)
         form.addRow("Формат листа ГОСТ:", self._format_combo)
         form.addRow("", self._overflow_chk)
+        form.addRow("", self._show_callouts_chk)
 
         # Output directory & base name
         dir_row = QHBoxLayout()
@@ -150,20 +154,35 @@ class ExportDialog(QDialog):
         out_dir = Path(self._dir_edit.text().strip())
         base = self._base_name_edit.text().strip() or "vent_project"
         created: list[str] = []
+        callouts_on = self._show_callouts_chk.isChecked()
         try:
             if self._chk_pdf.isChecked():
-                p = export_project_to_pdf(project, out_dir / f"{base}.pdf", self.catalog_repo)
+                p = export_project_to_pdf(
+                    project,
+                    out_dir / f"{base}.pdf",
+                    self.catalog_repo,
+                    show_callouts=callouts_on,
+                )
                 created.append(str(p))
             if self._chk_png.isChecked():
                 p = export_project_to_png(
-                    project, out_dir / f"{base}.png", self.catalog_repo, dpi=self._dpi_spin.value()
+                    project,
+                    out_dir / f"{base}.png",
+                    self.catalog_repo,
+                    dpi=self._dpi_spin.value(),
+                    show_callouts=callouts_on,
                 )
                 created.append(str(p))
             if self._chk_xlsx.isChecked():
                 p = export_project_to_excel(project, out_dir / f"{base}.xlsx", self.catalog_repo)
                 created.append(str(p))
             if self._chk_dxf.isChecked():
-                p = export_project_to_dxf(project, out_dir / f"{base}.dxf", self.catalog_repo)
+                p = export_project_to_dxf(
+                    project,
+                    out_dir / f"{base}.dxf",
+                    self.catalog_repo,
+                    show_callouts=callouts_on,
+                )
                 created.append(str(p))
         except Exception as exc:
             QMessageBox.critical(self, "Ошибка экспорта", str(exc))

@@ -256,8 +256,11 @@ def calculate_network_aerodynamics(
         node = sys_nodes[nid]
         kids = children_segs[nid]
         if not kids:
-            # Leaf node (terminal or open end)
-            subtree_flow[nid] = max(0.0, node.flow_m3h)
+            # Leaf node (terminal, open end, or umbrella; equipment capacity is not a room sink)
+            if node.node_type in (NodeType.FAN, NodeType.ERV, NodeType.SUPPLY_UNIT, NodeType.COLLECTOR):
+                subtree_flow[nid] = 0.0
+            else:
+                subtree_flow[nid] = max(0.0, node.flow_m3h)
         else:
             total_kids_flow = sum(subtree_flow[c_id] for c_id, _ in kids)
             # If an intermediate node also has a direct terminal flow, include it
@@ -270,6 +273,30 @@ def calculate_network_aerodynamics(
                 seg.flow_m3h = round(subtree_flow[nid], 2)
 
     total_flow = subtree_flow.get(root_node.id, 0.0)  # type: ignore[arg-type]
+
+    # Проверка паспортной производительности установок и вентиляторов (м³/ч)
+    for eq in sys_nodes.values():
+        if eq.node_type not in (NodeType.ERV, NodeType.SUPPLY_UNIT, NodeType.FAN):
+            continue
+        cap = float(eq.flow_m3h or 0.0)
+        if cap <= 0.0:
+            continue
+        eq_title = (
+            _unit_title(eq)
+            if eq.node_type in UNIT_NODE_TYPES
+            else (f"Вентилятор '{eq.label}'" if eq.label else f"Вентилятор #{eq.id}")
+        )
+        if total_flow > cap + 0.5:
+            warnings.append(
+                f"Нехватка мощности оборудования: расчётный расход сети {system.code} "
+                f"({total_flow:.0f} м³/ч) превышает заданную производительность "
+                f"{eq_title} ({cap:.0f} м³/ч) на {total_flow - cap:.0f} м³/ч."
+            )
+        elif total_flow <= 0.0:
+            warnings.append(
+                f"Для {eq_title} задана производительность {cap:.0f} м³/ч, но на концах веток "
+                "(диффузорах / концах труб) ещё не указаны расходы воздуха."
+            )
 
     # Step B: Determine hydraulic losses per directed segment (u -> v)
     seg_results_by_id: dict[int, SegmentAeroResult] = {}
@@ -406,8 +433,29 @@ def calculate_network_aerodynamics(
                     )
             else:
                 zeta_sum += 2.5  # Типовой КМС решетки/диффузора
+            if not children_segs[v] and bool(getattr(node_v, "end_elbow_90", True)):
+                zeta_sum += calc_elbow_zeta(90.0, DEFAULT_ELBOW_RADIUS_RATIO)
         elif node_v.node_type == NodeType.OPEN_END:
-            zeta_sum += node_v.zeta_override if node_v.zeta_override is not None else 1.0
+            if len(children_segs[v]) == 1:
+                child_id, _ = children_segs[v][0]
+                angle = _angle_between_vectors_deg(
+                    _node_direction_vector(node_u, node_v),
+                    _node_direction_vector(node_v, sys_nodes[child_id]),
+                )
+                if angle >= 10.0:
+                    zeta_sum += calc_elbow_zeta(angle, DEFAULT_ELBOW_RADIUS_RATIO)
+            else:
+                zeta_sum += node_v.zeta_override if node_v.zeta_override is not None else 1.0
+                if not children_segs[v] and bool(getattr(node_v, "end_elbow_90", True)):
+                    zeta_sum += calc_elbow_zeta(90.0, DEFAULT_ELBOW_RADIUS_RATIO)
+        elif node_v.node_type == NodeType.JUNCTION and len(children_segs[v]) == 1:
+            child_id, _ = children_segs[v][0]
+            angle = _angle_between_vectors_deg(
+                _node_direction_vector(node_u, node_v),
+                _node_direction_vector(node_v, sys_nodes[child_id]),
+            )
+            if angle >= 10.0:
+                zeta_sum += calc_elbow_zeta(angle, DEFAULT_ELBOW_RADIUS_RATIO)
 
         local_loss = zeta_sum * dyn_pressure
         total_loss = linear_loss + local_loss

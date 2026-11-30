@@ -202,6 +202,12 @@ class MainWindow(QMainWindow):
         self._grid_chk.toggled.connect(self._toggle_grid)
         tb.addWidget(self._grid_chk)
 
+        self._callouts_chk = QCheckBox("Сноски")
+        self._callouts_chk.setChecked(True)
+        self._callouts_chk.setToolTip("Показать или скрыть выносные сноски ГОСТ на всех элементах сети")
+        self._callouts_chk.toggled.connect(self.scene.set_show_callouts)
+        tb.addWidget(self._callouts_chk)
+
         tb.addSeparator()
         tb.addAction("Показать всё", self._fit_view)
 
@@ -209,6 +215,7 @@ class MainWindow(QMainWindow):
         self.scene.cursor_moved_mm.connect(
             lambda x, y: self._coords_label.setText(f"X: {x:.0f} мм  Y: {y:.0f} мм")
         )
+        self.view.zoom_changed.connect(lambda _s: self.scene._refresh_callouts())
         self.scene.status_hint.connect(self._hint_label.setText)
         self.scene.calibration_picked.connect(self._handle_calibration_picked)
         self.scene.selectionChanged.connect(self._handle_selection_changed)
@@ -381,7 +388,12 @@ class MainWindow(QMainWindow):
     def open_export_dialog(self) -> None:
         if self.project_repo is None:
             return
-        dlg = ExportDialog(self.project_repo, self.catalog_repo, self)
+        dlg = ExportDialog(
+            self.project_repo,
+            self.catalog_repo,
+            self,
+            show_callouts=self._callouts_chk.isChecked(),
+        )
         dlg.exec()
 
     # ------------------------------------------------------------------ проекты

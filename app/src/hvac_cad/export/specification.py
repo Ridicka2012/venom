@@ -22,6 +22,7 @@ from hvac_cad.domain.arktos_data import (
 from hvac_cad.domain.duct_kinds import is_flexible_segment
 from hvac_cad.domain.enums import HeaterType, NodeType, UNIT_NODE_TYPES
 from hvac_cad.domain.project_models import ProjectData
+from hvac_cad.export.callouts import find_system_root_ids, is_auto_end_elbow_90
 from hvac_cad.gui.scene.box_geometry import box_size, segment_end_points
 
 _NONSTANDARD = " (нестандартный)"
@@ -116,21 +117,27 @@ def build_equipment_specification(
     spec_rows: list[SpecRow] = []
     pos_idx = 1
 
-    # 1. Fans (from systems or FAN nodes)
+    # 1. Fans (from FAN nodes on plan, fallback to system fan_catalog_id)
     fan_counts: dict[tuple[str, str, str], int] = defaultdict(int)
-    for sys_obj in project.systems:
-        if sys_obj.fan_catalog_id and sys_obj.fan_catalog_id in fans_by_id:
-            f = fans_by_id[sys_obj.fan_catalog_id]
-            key = (f"Вентилятор канальный Ø{f.connection_diameter_mm}", f.model_name, f.manufacturer_name or "По каталогу")
+    for node in project.nodes:
+        if node.node_type == NodeType.FAN:
+            flow_part = f", L={node.flow_m3h:g} м³/ч" if node.flow_m3h > 0 else ""
+            if node.fan_catalog_id and node.fan_catalog_id in fans_by_id:
+                f = fans_by_id[node.fan_catalog_id]
+                key = (
+                    f"Вентилятор канальный Ø{f.connection_diameter_mm}{flow_part}",
+                    f.model_name,
+                    f.manufacturer_name or "По каталогу",
+                )
+            else:
+                model_lbl = f"L={node.flow_m3h:g} м³/ч" if node.flow_m3h > 0 else (node.label or "По расчёту")
+                key = ("Вентилятор вентиляционной системы", model_lbl, "-")
             fan_counts[key] += 1
     if not fan_counts:
-        for node in project.nodes:
-            if node.node_type == NodeType.FAN:
-                if node.fan_catalog_id and node.fan_catalog_id in fans_by_id:
-                    f = fans_by_id[node.fan_catalog_id]
-                    key = (f"Вентилятор Ø{f.connection_diameter_mm}", f.model_name, f.manufacturer_name or "По каталогу")
-                else:
-                    key = ("Вентилятор вентиляционной системы", node.label or "По расчёту", "-")
+        for sys_obj in project.systems:
+            if sys_obj.fan_catalog_id and sys_obj.fan_catalog_id in fans_by_id:
+                f = fans_by_id[sys_obj.fan_catalog_id]
+                key = (f"Вентилятор канальный Ø{f.connection_diameter_mm}", f.model_name, f.manufacturer_name or "По каталогу")
                 fan_counts[key] += 1
     for (name, model, mfg), count in sorted(fan_counts.items()):
         spec_rows.append(SpecRow(str(pos_idx), name, model, mfg, "шт.", float(count)))
@@ -265,20 +272,46 @@ def build_equipment_specification(
         )
         pos_idx += 1
 
-    # 5. Fittings: elbows (КО), reducers (КП), tees (КТ), crosses (КК)
+    # 5. Fittings: elbows (КО), reducers (КП), tees (КТ), crosses (КК), dampers (РВК), caps (КЗ)
     # ключ: (порядок, d1, d2, название, марка, изготовитель)
+    root_ids = find_system_root_ids(project.nodes, project.segments)
     fit_counts: dict[tuple[int, int, int, str, str, str], int] = defaultdict(int)
     for node in project.nodes:
         if node.id is None:
             continue
         inc = incident.get(node.id, [])
 
-        if node.node_type == NodeType.ELBOW:
+        # Автоматический вертикальный отвод 90° (или заглушка) на конце ветки в помещении
+        if len(inc) == 1 and node.node_type in (NodeType.OPEN_END, NodeType.TERMINAL):
+            if node.id not in root_ids:
+                diam = int(inc[0][0].diameter_mm)
+                if is_auto_end_elbow_90(node, len(inc), root_ids):
+                    key = (
+                        1, 90, diam,
+                        f"Отвод 90° Ø{diam}",
+                        f"КО-У-90-{diam}",
+                        CATALOG_MANUFACTURER,
+                    )
+                    fit_counts[key] += 1
+                elif node.node_type == NodeType.OPEN_END:
+                    key = (
+                        6, diam, 0,
+                        f"Заглушка круглая Ø{diam}",
+                        f"КЗ-{diam}",
+                        CATALOG_MANUFACTURER,
+                    )
+                    fit_counts[key] += 1
+            continue
+
+        if node.node_type == NodeType.ELBOW or (
+            node.node_type in (NodeType.JUNCTION, NodeType.OPEN_END) and len(inc) == 2
+        ):
             diam = max((int(s.diameter_mm) for s, _o in inc), default=160)
             angle = 90
+            has_turn = node.node_type == NodeType.ELBOW
             if len(inc) >= 2:
-                s0, o0 = inc[0]
-                s1, o1 = inc[1]
+                s0, _o0 = inc[0]
+                s1, _o1 = inc[1]
                 p0a, p0b = segment_end_points(
                     nodes_by_id[s0.start_node_id], nodes_by_id[s0.end_node_id], s0.start_port, s0.end_port
                 )
@@ -291,15 +324,17 @@ def build_equipment_specification(
                 v2 = _unit_vector(node.x_mm, node.y_mm, far1[0], far1[1])
                 if v1 is not None and v2 is not None:
                     dot = max(-1.0, min(1.0, v1[0] * v2[0] + v1[1] * v2[1]))
-                    between = math.degrees(math.acos(dot))
-                    angle = _nearest_elbow_angle(180.0 - between)
-            key = (
-                1, angle, diam,
-                f"Отвод {angle}° Ø{diam}",
-                f"КО-У-{angle}-{diam}",
-                CATALOG_MANUFACTURER,
-            )
-            fit_counts[key] += 1
+                    turn_deg = 180.0 - math.degrees(math.acos(dot))
+                    has_turn = has_turn or (turn_deg >= 7.5)
+                    angle = _nearest_elbow_angle(turn_deg)
+            if has_turn:
+                key = (
+                    1, angle, diam,
+                    f"Отвод {angle}° Ø{diam}",
+                    f"КО-У-{angle}-{diam}",
+                    CATALOG_MANUFACTURER,
+                )
+                fit_counts[key] += 1
 
         elif node.node_type == NodeType.REDUCER:
             diams = sorted({int(s.diameter_mm) for s, _o in inc})
@@ -418,16 +453,18 @@ def build_equipment_specification(
         elif node.node_type == NodeType.ERV:
             eta = float(node.recovery_eff_pct or 0.0)
             dp = float(node.unit_loss_pa or 0.0)
+            flow_str = f"L={node.flow_m3h:g} м³/ч, " if node.flow_m3h > 0 else ""
             key = (
                 f"ПВУ с рекуперацией {w}×{h} мм",
-                f"η={eta:g} %, ΔP={dp:g} Па",
+                f"{flow_str}η={eta:g} %, ΔP={dp:g} Па",
                 "По расчёту",
             )
         else:  # NodeType.SUPPLY_UNIT
             dp = float(node.unit_loss_pa or 0.0)
+            flow_str = f"L={node.flow_m3h:g} м³/ч, " if node.flow_m3h > 0 else ""
             key = (
                 f"Приточная установка {w}×{h} мм",
-                f"ΔP={dp:g} Па",
+                f"{flow_str}ΔP={dp:g} Па",
                 "По расчёту",
             )
         box_counts[key] += 1

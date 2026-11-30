@@ -122,6 +122,7 @@ class NetworkNode:
     reducer_type: ReducerType = ReducerType.CENTRAL          # Тип перехода (узел REDUCER)
     reducer_flat_side: ReducerFlatSide = ReducerFlatSide.LEFT  # Сторона прямой стенки у одностороннего перехода
     damper_angle_deg: float = 0.0           # Угол открытия дроссель-клапана: 0 — открыт, 90 — закрыт
+    end_elbow_90: bool = True               # Вертикальный отвод 90° на конце ветки (опуск к решётке/диффузору)
     @property
     def is_box(self) -> bool:
         """Узел рисуется прямоугольным боксом (коллектор, ПВУ, приточная установка)."""

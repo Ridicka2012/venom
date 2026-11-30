@@ -37,6 +37,33 @@ def snap_to_grid(x_mm: float, y_mm: float, grid_step_mm: float) -> tuple[float, 
 ALLOWED_TURN_ANGLES_DEG: tuple[float, ...] = (0.0, 15.0, 30.0, 45.0, 60.0, 90.0)
 
 
+def _project_exact_ray(
+    start_mm: tuple[float, float],
+    angle_deg: float,
+    dx: float,
+    dy: float,
+    min_len: float = 0.0,
+) -> tuple[float, float]:
+    """Проекция вектора (dx, dy) на луч под точным углом angle_deg (0°/90° без погрешности float)."""
+    norm_deg = angle_deg % 360.0
+    rad = math.radians(norm_deg)
+    cos_a = math.cos(rad)
+    sin_a = math.sin(rad)
+    proj_len = max(min_len, dx * cos_a + dy * sin_a)
+    if abs(norm_deg - 0.0) < 1e-6 or abs(norm_deg - 360.0) < 1e-6:
+        return (round(start_mm[0] + proj_len, 2), start_mm[1])
+    if abs(norm_deg - 180.0) < 1e-6:
+        return (round(start_mm[0] - proj_len, 2), start_mm[1])
+    if abs(norm_deg - 90.0) < 1e-6:
+        return (start_mm[0], round(start_mm[1] + proj_len, 2))
+    if abs(norm_deg - 270.0) < 1e-6:
+        return (start_mm[0], round(start_mm[1] - proj_len, 2))
+    return (
+        round(start_mm[0] + proj_len * cos_a, 2),
+        round(start_mm[1] + proj_len * sin_a, 2),
+    )
+
+
 def snap_ortho_angle(
     start_mm: tuple[float, float],
     target_mm: tuple[float, float],
@@ -51,16 +78,9 @@ def snap_ortho_angle(
     length = math.hypot(dx, dy)
     if length < 1e-6 or step_deg <= 0:
         return target_mm
-    raw_angle_rad = math.atan2(dy, dx)
-    step_rad = math.radians(step_deg)
-    snapped_angle_rad = round(raw_angle_rad / step_rad) * step_rad
-    cos_a = math.cos(snapped_angle_rad)
-    sin_a = math.sin(snapped_angle_rad)
-    proj_len = max(0.0, dx * cos_a + dy * sin_a)
-    return (
-        round(start_mm[0] + proj_len * cos_a, 2),
-        round(start_mm[1] + proj_len * sin_a, 2),
-    )
+    raw_deg = math.degrees(math.atan2(dy, dx))
+    snapped_deg = round(raw_deg / step_deg) * step_deg
+    return _project_exact_ray(start_mm, snapped_deg, dx, dy, min_len=0.0)
 
 
 def snap_continuation_point(
@@ -71,6 +91,9 @@ def snap_continuation_point(
 ) -> tuple[float, float]:
     """Snap outgoing ray (start_mm -> target_mm) to allowed standard elbow turns
     (0°, ±15°, ±30°, ±45°, ±60°, ±90°) relative to incoming segment (prev_mm -> start_mm).
+
+    Входящее направление сначала выравнивается до кратного 15°, чтобы сдвиг оси
+    после одностороннего перехода или патрубка никогда не давал наклон ~1–2°.
     """
     in_dx = start_mm[0] - prev_mm[0]
     in_dy = start_mm[1] - prev_mm[1]
@@ -81,35 +104,29 @@ def snap_continuation_point(
     length = math.hypot(dx, dy)
     if length < 1e-6:
         return target_mm
-    in_rad = math.atan2(in_dy, in_dx)
+    in_deg = round(math.degrees(math.atan2(in_dy, in_dx)) / 15.0) * 15.0
     raw_rad = math.atan2(dy, dx)
-    candidates: list[float] = []
+    candidates_deg: list[float] = []
     for t_deg in allowed_turns_deg:
-        t_rad = math.radians(t_deg)
-        candidates.append(in_rad + t_rad)
+        candidates_deg.append(in_deg + t_deg)
         if t_deg > 0.0:
-            candidates.append(in_rad - t_rad)
-    best_rad = candidates[0]
+            candidates_deg.append(in_deg - t_deg)
+    best_deg = candidates_deg[0]
     best_diff = 1e9
-    for cand in candidates:
-        diff = abs(math.atan2(math.sin(raw_rad - cand), math.cos(raw_rad - cand)))
+    for cand_deg in candidates_deg:
+        cand_rad = math.radians(cand_deg)
+        diff = abs(math.atan2(math.sin(raw_rad - cand_rad), math.cos(raw_rad - cand_rad)))
         if diff < best_diff:
             best_diff = diff
-            best_rad = cand
-    cos_a = math.cos(best_rad)
-    sin_a = math.sin(best_rad)
-    proj_len = max(length * 0.5, dx * cos_a + dy * sin_a)
-    return (
-        round(start_mm[0] + proj_len * cos_a, 2),
-        round(start_mm[1] + proj_len * sin_a, 2),
-    )
+            best_deg = cand_deg
+    return _project_exact_ray(start_mm, best_deg, dx, dy, min_len=length * 0.5)
 
 
 def is_angle_multiple(
     p1_mm: tuple[float, float],
     p2_mm: tuple[float, float],
     step_deg: float = 15.0,
-    tolerance_deg: float = 1.0,
+    tolerance_deg: float = 0.35,
 ) -> bool:
     """True, если направление p1 -> p2 кратно step_deg (с допуском)."""
     dx = p2_mm[0] - p1_mm[0]
