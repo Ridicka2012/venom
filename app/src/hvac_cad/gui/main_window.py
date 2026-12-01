@@ -447,7 +447,7 @@ class MainWindow(QMainWindow):
     def _update_window_title(self) -> None:
         name = self._project_path.name if self._project_path is not None else "Новый проект"
         star = "*" if self.is_dirty() else ""
-        self.setWindowTitle(f"HVAC CAD — {name}{star}")
+        self.setWindowTitle(f"HVAC CAD MVP — {name}{star}")
 
     def _reset_history(self, mark_clean: bool = True) -> None:
         self._undo_stack.clear()
