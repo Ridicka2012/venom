@@ -29,6 +29,33 @@ ARKTOS_ELBOW_SPECS: tuple[tuple[str, int, float], ...] = (
     ("elbow_15", 15, 0.06),
 )
 
+# Стандартные приточные и вытяжные решётки с адаптером под круглый воздуховод:
+# (model_name, mounting_type, diam_mm, min_flow, max_flow, face_area_m2, zeta, noise_dba, maker_name)
+STANDARD_GRILLE_SPECS: tuple[tuple[str, str, int, float, float, float, float, float, str], ...] = (
+    # Приточные однорядные регулируемые решётки Арктос
+    ("Решётка приточная АМН-К 100", "Стеновой / воздуховод", 100, 35.0, 130.0, 0.0065, 1.9, 23.0, "Арктос"),
+    ("Решётка приточная АМН-К 125", "Стеновой / воздуховод", 125, 55.0, 200.0, 0.0098, 1.9, 24.0, "Арктос"),
+    ("Решётка приточная АМН-К 160", "Стеновой / воздуховод", 160, 90.0, 360.0, 0.0155, 1.8, 26.0, "Арктос"),
+    ("Решётка приточная АМН-К 200", "Стеновой / воздуховод", 200, 150.0, 560.0, 0.0245, 1.8, 28.0, "Арктос"),
+    ("Решётка приточная АМН-К 250", "Стеновой / воздуховод", 250, 250.0, 900.0, 0.0380, 1.7, 30.0, "Арктос"),
+    # Приточные двухрядные регулируемые решётки Арктос
+    ("Решётка приточная двухрядная АДН-К 125", "Стеновой / воздуховод", 125, 60.0, 220.0, 0.0102, 2.0, 24.0, "Арктос"),
+    ("Решётка приточная двухрядная АДН-К 160", "Стеновой / воздуховод", 160, 100.0, 380.0, 0.0160, 2.0, 26.0, "Арктос"),
+    ("Решётка приточная двухрядная АДН-К 200", "Стеновой / воздуховод", 200, 160.0, 600.0, 0.0250, 2.0, 28.0, "Арктос"),
+    ("Решётка приточная двухрядная АДН-К 250", "Стеновой / воздуховод", 250, 260.0, 950.0, 0.0390, 1.9, 30.0, "Арктос"),
+    ("Решётка приточная двухрядная АДН-К 315", "Стеновой / воздуховод", 315, 400.0, 1450.0, 0.0620, 1.9, 32.0, "Арктос"),
+    # Наружные воздухозаборные приточные решётки Арктос
+    ("Решётка наружная приточная АРН-К 160", "Фасадный / наружный", 160, 80.0, 320.0, 0.0140, 2.6, 27.0, "Арктос"),
+    ("Решётка наружная приточная АРН-К 200", "Фасадный / наружный", 200, 130.0, 500.0, 0.0220, 2.5, 29.0, "Арктос"),
+    ("Решётка наружная приточная АРН-К 250", "Фасадный / наружный", 250, 210.0, 800.0, 0.0350, 2.5, 31.0, "Арктос"),
+    ("Решётка наружная приточная АРН-К 315", "Фасадный / наружный", 315, 350.0, 1250.0, 0.0560, 2.4, 33.0, "Арктос"),
+    # Вытяжные решётки Лиссант
+    ("Решётка вытяжная АМР-К 100", "Стеновой / воздуховод", 100, 30.0, 120.0, 0.0060, 2.2, 23.0, "Лиссант"),
+    ("Решётка вытяжная АМР-К 160", "Стеновой / воздуховод", 160, 85.0, 330.0, 0.0148, 2.1, 26.0, "Лиссант"),
+    ("Решётка вытяжная АМР-К 200", "Стеновой / воздуховод", 200, 140.0, 520.0, 0.0235, 2.0, 28.0, "Лиссант"),
+    ("Решётка вытяжная АМР-К 250", "Стеновой / воздуховод", 250, 230.0, 850.0, 0.0365, 2.0, 30.0, "Лиссант"),
+)
+
 
 def seed_catalog_if_empty(conn: sqlite3.Connection) -> bool:
     """Populate catalog.db with baseline HVAC data where tables are empty.
@@ -45,7 +72,61 @@ def seed_catalog_if_empty(conn: sqlite3.Connection) -> bool:
         seeded = True
     if _seed_missing_elbows(conn):
         seeded = True
+    if _seed_missing_grilles(conn):
+        seeded = True
     return seeded
+
+
+def _seed_missing_grilles(conn: sqlite3.Connection) -> bool:
+    """Дозаполнить приточные и вытяжные решётки в существующем catalog.db."""
+    existing_names = {
+        str(r[0]).lower().replace("ё", "е")
+        for r in conn.execute("SELECT model_name FROM terminal_catalog").fetchall()
+    }
+    missing = [
+        spec
+        for spec in STANDARD_GRILLE_SPECS
+        if spec[0].lower().replace("ё", "е") not in existing_names
+    ]
+    if not missing:
+        return False
+    with transaction(conn):
+        conn.execute(
+            "INSERT OR IGNORE INTO manufacturers (name, country, website) VALUES (?, ?, ?)",
+            ("Арктос", "Россия", "https://arktika.ru"),
+        )
+        conn.execute(
+            "INSERT OR IGNORE INTO manufacturers (name, country, website) VALUES (?, ?, ?)",
+            ("Лиссант", "Россия", "https://lissant.ru"),
+        )
+        maker_ids = {
+            str(r[1]): int(r[0])
+            for r in conn.execute("SELECT id, name FROM manufacturers").fetchall()
+        }
+        conn.executemany(
+            """
+            INSERT INTO terminal_catalog
+                (kind, model_name, mounting_type, connection_diameter_mm, min_flow_m3h, max_flow_m3h,
+                 face_area_m2, default_zeta, noise_dba_nom, manufacturer_id)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            [
+                (
+                    "grille",
+                    model_name,
+                    mounting,
+                    diam,
+                    min_f,
+                    max_f,
+                    area,
+                    zeta,
+                    noise,
+                    maker_ids[maker],
+                )
+                for model_name, mounting, diam, min_f, max_f, area, zeta, noise, maker in missing
+            ],
+        )
+    return True
 
 
 def _seed_missing_elbows(conn: sqlite3.Connection) -> bool:

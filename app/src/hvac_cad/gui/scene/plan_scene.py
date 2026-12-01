@@ -29,7 +29,7 @@ from hvac_cad.domain.arktos_data import (
     reducer_length_mm,
     tee_dimensions_mm,
 )
-from hvac_cad.domain.catalog_models import SilencerCatalogItem
+from hvac_cad.domain.catalog_models import SilencerCatalogItem, TerminalCatalogItem
 from hvac_cad.domain.enums import (
     BOX_NODE_TYPES,
     UNIT_NODE_TYPES,
@@ -37,6 +37,7 @@ from hvac_cad.domain.enums import (
     FittingKind,
     NodeType,
     SystemType,
+    TerminalKind,
     UnitPort,
 )
 from hvac_cad.domain.project_models import (
@@ -138,8 +139,9 @@ class PlanScene(QGraphicsScene):
         self._systems_by_id: dict[int, VentSystem] = {}
         self._node_items: dict[int, NodeGraphicsItem] = {}
         self._duct_items: dict[int, DuctGraphicsItem] = {}
-        # Кэш записей справочника глушителей (сбрасывается при изменении топологии)
+        # Кэш записей справочника глушителей и воздухораспределителей
         self._silencer_cache: dict[int, SilencerCatalogItem | None] = {}
+        self._terminal_cache: dict[int, TerminalCatalogItem | None] = {}
         # Кэш геометрии переходов между диаметрами (сбрасывается при изменении топологии)
         self._reducer_cache: dict[tuple, ReducerGeometry | None] = {}
         # Какой сдвиг трассы за переходом Тип 2 уже применён (узел перехода -> вектор)
@@ -1339,7 +1341,16 @@ class PlanScene(QGraphicsScene):
             f"Вентилятор {fan.model_name} установлен на трубе системы {sys_obj.code}."
         )
         return True
-    # ------------------------------------------------------------------ глушители
+    # ------------------------------------------------------------------ глушители и решётки
+    def terminal_item(self, node: NetworkNode) -> TerminalCatalogItem | None:
+        """Запись справочника для узла-воздухораспределителя (диффузора / решётки)."""
+        tid = node.terminal_catalog_id
+        if tid is None or self.catalog_repo is None:
+            return None
+        if tid not in self._terminal_cache:
+            self._terminal_cache[tid] = self.catalog_repo.get_terminal(tid)
+        return self._terminal_cache[tid]
+
     def silencer_item(self, node: NetworkNode) -> SilencerCatalogItem | None:
         """Запись справочника для узла-глушителя (None, если не найдена)."""
         sid = node.silencer_catalog_id
@@ -2732,13 +2743,32 @@ class PlanScene(QGraphicsScene):
             term = self.catalog_repo.get_terminal(catalog_id)
             if term is None:
                 return
-            nearest = self._find_nearest_node(pos.x(), pos.y(), sys_obj.id)
+            low_name = term.model_name.lower()
+            nearest_any = self._find_nearest_node(pos.x(), pos.y(), None)
+            if nearest_any is not None and nearest_any.node_type in (NodeType.OPEN_END, NodeType.TERMINAL):
+                target_sys = self._systems_by_id.get(nearest_any.system_id) or sys_obj
+                nearest = nearest_any
+            else:
+                if "приточ" in low_name and SystemType.SUPPLY in self._systems_by_type:
+                    target_sys = self._systems_by_type[SystemType.SUPPLY]
+                elif ("вытяж" in low_name or "амр" in low_name) and SystemType.EXHAUST in self._systems_by_type:
+                    target_sys = self._systems_by_type[SystemType.EXHAUST]
+                else:
+                    target_sys = sys_obj
+                nearest = self._find_nearest_node(pos.x(), pos.y(), target_sys.id)
+
             nom_flow = round((term.min_flow_m3h + term.max_flow_m3h) / 2.0, 0)
             term_count = sum(
                 1 for it in self._node_items.values()
-                if it.node.system_id == sys_obj.id and it.node.node_type == NodeType.TERMINAL
+                if it.node.system_id == target_sys.id and it.node.node_type == NodeType.TERMINAL
             ) + 1
-            prefix = "Д" if term.kind.value == "diffuser" else "Р"
+            if term.kind == TerminalKind.DIFFUSER:
+                prefix = "Д"
+            elif term.kind == TerminalKind.GRILLE:
+                prefix = "РП" if target_sys.system_type == SystemType.SUPPLY else "РВ"
+            else:
+                prefix = "К"
+
             if nearest is not None and nearest.node_type in (NodeType.OPEN_END, NodeType.TERMINAL):
                 nearest.node_type = NodeType.TERMINAL
                 nearest.terminal_catalog_id = term.id
@@ -2749,9 +2779,10 @@ class PlanScene(QGraphicsScene):
                 if self.on_update_node:
                     self.on_update_node(nearest)
                 self._node_items[nearest.id].refresh_label()  # type: ignore[index]
+                self._node_items[nearest.id].update()  # type: ignore[index]
             else:
                 node = NetworkNode(
-                    system_id=sys_obj.id,
+                    system_id=target_sys.id,  # type: ignore[arg-type]
                     node_type=NodeType.TERMINAL,
                     x_mm=x_mm,
                     y_mm=y_mm,
@@ -2761,8 +2792,10 @@ class PlanScene(QGraphicsScene):
                 )
                 if self.on_create_node:
                     self.on_create_node(node)
-                self._add_node_item(node, sys_obj.color_hex)
-            self.status_hint.emit(f"Размещён элемент {term.model_name} (L={nom_flow:.0f} м³/ч).")
+                self._add_node_item(node, target_sys.color_hex)
+            self.status_hint.emit(
+                f"Размещён элемент {term.model_name} в системе {target_sys.code} (L={nom_flow:.0f} м³/ч)."
+            )
             self.network_changed.emit()
             event.acceptProposedAction()
             return

@@ -25,6 +25,30 @@ class RoomAirExchangeResult:
 
 
 @dataclass(slots=True)
+class RoomActualAirBalance:
+    """Comparison of normative SP 60.13330 room air exchange vs. actual network terminal flows."""
+
+    room_id: int
+    room_number: str
+    room_name: str
+    room_type_label: str
+    volume_m3: float
+    required_supply_m3h: float
+    actual_supply_m3h: float
+    supply_diff_m3h: float
+    required_exhaust_m3h: float
+    actual_exhaust_m3h: float
+    exhaust_diff_m3h: float
+    supply_nodes_count: int = 0
+    exhaust_nodes_count: int = 0
+    supply_details: str = ""
+    exhaust_details: str = ""
+    status: str = "ok"  # "ok" | "deficit" | "excess" | "unassigned"
+    status_text: str = "Норма выполнена"
+    formula_note: str = ""
+
+
+@dataclass(slots=True)
 class SegmentAeroResult:
     segment_id: int
     start_node_id: int

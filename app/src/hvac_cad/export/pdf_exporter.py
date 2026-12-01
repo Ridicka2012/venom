@@ -15,7 +15,7 @@ from reportlab.pdfgen.canvas import Canvas
 from hvac_cad.config import EXHAUST_COLOR_HEX, SUPPLY_COLOR_HEX
 from hvac_cad.gui.scene.geometry import damper_half_length_mm
 from hvac_cad.db.catalog_repo import CatalogRepository
-from hvac_cad.domain.enums import BOX_NODE_TYPES, DuctRenderMode, NodeType, SystemType
+from hvac_cad.domain.enums import BOX_NODE_TYPES, DuctRenderMode, NodeType, SystemType, TerminalKind
 from hvac_cad.domain.project_models import NetworkNode, ProjectData, VentSystem
 from hvac_cad.export.callouts import (
     PlacedCallout,
@@ -806,13 +806,26 @@ def _draw_plan_vector_pdf(
             c.setFillColor(col)
             c.drawPath(tri, stroke=1, fill=1)
         elif node.node_type == NodeType.TERMINAL:
-            r = 1.8
+            t_item = (
+                catalog_repo.get_terminal(node.terminal_catalog_id)
+                if (catalog_repo is not None and node.terminal_catalog_id is not None)
+                else None
+            )
             c.setFillColor(colors.white)
-            c.rect((nx - r) * mm, (ny - r) * mm, 2 * r * mm, 2 * r * mm, stroke=1, fill=1)
-            c.line((nx - r) * mm, (ny - r) * mm, (nx + r) * mm, (ny + r) * mm)
-            c.line((nx - r) * mm, (ny + r) * mm, (nx + r) * mm, (ny - r) * mm)
-            if is_auto_end_elbow_90(node, n_inc, root_ids):
-                c.circle(nx * mm, ny * mm, (r * 0.65) * mm, stroke=1, fill=0)
+            if t_item is not None and t_item.kind == TerminalKind.GRILLE:
+                hw, hh = 2.15, 1.35
+                c.rect((nx - hw) * mm, (ny - hh) * mm, 2 * hw * mm, 2 * hh * mm, stroke=1, fill=1)
+                for y_slat in (-hh * 0.45, 0.0, hh * 0.45):
+                    c.line((nx - hw * 0.78) * mm, (ny + y_slat) * mm, (nx + hw * 0.78) * mm, (ny + y_slat) * mm)
+                if is_auto_end_elbow_90(node, n_inc, root_ids):
+                    c.circle(nx * mm, ny * mm, (hh * 0.72) * mm, stroke=1, fill=0)
+            else:
+                r = 1.8
+                c.rect((nx - r) * mm, (ny - r) * mm, 2 * r * mm, 2 * r * mm, stroke=1, fill=1)
+                c.line((nx - r) * mm, (ny - r) * mm, (nx + r) * mm, (ny + r) * mm)
+                c.line((nx - r) * mm, (ny + r) * mm, (nx + r) * mm, (ny - r) * mm)
+                if is_auto_end_elbow_90(node, n_inc, root_ids):
+                    c.circle(nx * mm, ny * mm, (r * 0.65) * mm, stroke=1, fill=0)
         elif node.node_type == NodeType.REDUCER:
             pass  # переход нарисован трапецией (см. шаг 2б)
         elif node.node_type == NodeType.ELBOW:
@@ -1342,13 +1355,28 @@ def export_project_to_png(
                 fill=col_hex,
             )
         elif node.node_type == NodeType.TERMINAL:
-            r = 1.8 * px_per_mm
-            draw.rectangle([nx - r, ny - r, nx + r, ny + r], fill="#FFFFFF", outline=col_hex, width=2)
-            draw.line([(nx - r, ny - r), (nx + r, ny + r)], fill=col_hex, width=2)
-            draw.line([(nx - r, ny + r), (nx + r, ny - r)], fill=col_hex, width=2)
-            if is_auto_end_elbow_90(node, n_inc, root_ids):
-                ri = r * 0.65
-                draw.ellipse([nx - ri, ny - ri, nx + ri, ny + ri], outline=col_hex, width=2)
+            t_item = (
+                catalog_repo.get_terminal(node.terminal_catalog_id)
+                if (catalog_repo is not None and node.terminal_catalog_id is not None)
+                else None
+            )
+            if t_item is not None and t_item.kind == TerminalKind.GRILLE:
+                hw = 2.15 * px_per_mm
+                hh = 1.35 * px_per_mm
+                draw.rectangle([nx - hw, ny - hh, nx + hw, ny + hh], fill="#FFFFFF", outline=col_hex, width=2)
+                for y_slat in (-hh * 0.45, 0.0, hh * 0.45):
+                    draw.line([(nx - hw * 0.78, ny + y_slat), (nx + hw * 0.78, ny + y_slat)], fill=col_hex, width=2)
+                if is_auto_end_elbow_90(node, n_inc, root_ids):
+                    ri = hh * 0.72
+                    draw.ellipse([nx - ri, ny - ri, nx + ri, ny + ri], outline=col_hex, width=2)
+            else:
+                r = 1.8 * px_per_mm
+                draw.rectangle([nx - r, ny - r, nx + r, ny + r], fill="#FFFFFF", outline=col_hex, width=2)
+                draw.line([(nx - r, ny - r), (nx + r, ny + r)], fill=col_hex, width=2)
+                draw.line([(nx - r, ny + r), (nx + r, ny - r)], fill=col_hex, width=2)
+                if is_auto_end_elbow_90(node, n_inc, root_ids):
+                    ri = r * 0.65
+                    draw.ellipse([nx - ri, ny - ri, nx + ri, ny + ri], outline=col_hex, width=2)
         elif node.node_type == NodeType.REDUCER:
             pass  # переход нарисован трапецией
         elif node.node_type == NodeType.ELBOW:

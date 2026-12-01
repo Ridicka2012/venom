@@ -8,7 +8,7 @@ from pathlib import Path
 import ezdxf
 
 from hvac_cad.db.catalog_repo import CatalogRepository
-from hvac_cad.domain.enums import BOX_NODE_TYPES, DuctRenderMode, NodeType, SystemType
+from hvac_cad.domain.enums import BOX_NODE_TYPES, DuctRenderMode, NodeType, SystemType, TerminalKind
 from hvac_cad.domain.project_models import ProjectData
 from hvac_cad.export.callouts import (
     box_obstacle_rects,
@@ -372,16 +372,37 @@ def export_project_to_dxf(
                 dxfattribs={"layer": "VENT_EQUIP"},
             )
         elif node.node_type == NodeType.TERMINAL:
-            r = 140.0
-            msp.add_lwpolyline(
-                [(cx - r, cy - r), (cx + r, cy - r), (cx + r, cy + r), (cx - r, cy + r)],
-                close=True,
-                dxfattribs={"layer": "VENT_EQUIP"},
+            t_item = (
+                catalog_repo.get_terminal(node.terminal_catalog_id)
+                if (catalog_repo is not None and node.terminal_catalog_id is not None)
+                else None
             )
-            msp.add_line((cx - r, cy - r), (cx + r, cy + r), dxfattribs={"layer": "VENT_EQUIP"})
-            msp.add_line((cx - r, cy + r), (cx + r, cy - r), dxfattribs={"layer": "VENT_EQUIP"})
-            if is_auto_end_elbow_90(node, n_inc, root_ids):
-                msp.add_circle((cx, cy), radius=r * 0.65, dxfattribs={"layer": "VENT_EQUIP"})
+            if t_item is not None and t_item.kind == TerminalKind.GRILLE:
+                hw, hh = 150.0, 95.0
+                msp.add_lwpolyline(
+                    [(cx - hw, cy - hh), (cx + hw, cy - hh), (cx + hw, cy + hh), (cx - hw, cy + hh)],
+                    close=True,
+                    dxfattribs={"layer": "VENT_EQUIP"},
+                )
+                for y_slat in (-hh * 0.45, 0.0, hh * 0.45):
+                    msp.add_line(
+                        (cx - hw * 0.78, cy + y_slat),
+                        (cx + hw * 0.78, cy + y_slat),
+                        dxfattribs={"layer": "VENT_EQUIP"},
+                    )
+                if is_auto_end_elbow_90(node, n_inc, root_ids):
+                    msp.add_circle((cx, cy), radius=hh * 0.72, dxfattribs={"layer": "VENT_EQUIP"})
+            else:
+                r = 140.0
+                msp.add_lwpolyline(
+                    [(cx - r, cy - r), (cx + r, cy - r), (cx + r, cy + r), (cx - r, cy + r)],
+                    close=True,
+                    dxfattribs={"layer": "VENT_EQUIP"},
+                )
+                msp.add_line((cx - r, cy - r), (cx + r, cy + r), dxfattribs={"layer": "VENT_EQUIP"})
+                msp.add_line((cx - r, cy + r), (cx + r, cy - r), dxfattribs={"layer": "VENT_EQUIP"})
+                if is_auto_end_elbow_90(node, n_inc, root_ids):
+                    msp.add_circle((cx, cy), radius=r * 0.65, dxfattribs={"layer": "VENT_EQUIP"})
         elif node.node_type == NodeType.REDUCER:
             pass
         elif node.node_type == NodeType.ELBOW:

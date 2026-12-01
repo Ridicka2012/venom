@@ -232,6 +232,10 @@ class MainWindow(QMainWindow):
         )
         self.library_dock.open_catalog_editor_requested.connect(self.open_catalog_editor)
         self.calc_dock.network_recalculated.connect(self._on_network_recalculated)
+        self.rooms_dock.rooms_changed.connect(self.props_dock.refresh_rooms_choices)
+        self.rooms_dock.flows_distributed.connect(self._on_flows_distributed)
+        self.scene.network_changed.connect(self.rooms_dock.refresh_network_coverage)
+        self.props_dock.item_updated.connect(self.rooms_dock.refresh_network_coverage)
 
     # ------------------------------------------------------------------ сохранение в базу (со следом в истории)
     def _persist_node(self, node: NetworkNode) -> None:
@@ -278,6 +282,15 @@ class MainWindow(QMainWindow):
 
     def _on_network_recalculated(self) -> None:
         self._reload_scene_network_only()
+        self.rooms_dock.refresh_network_coverage()
+        self._schedule_history_point()
+
+    def _on_flows_distributed(self) -> None:
+        self._reload_scene_network_only()
+        self.rooms_dock.refresh_network_coverage()
+        self._hint_label.setText(
+            "Нормативные расходы помещений распределены на привязанные точки сети."
+        )
         self._schedule_history_point()
 
     # ------------------------------------------------------------------ история «Назад / Вперёд»
@@ -515,8 +528,17 @@ class MainWindow(QMainWindow):
         """Привязывает панели к текущему project_repo (нужно после каждой смены проекта)."""
         if self.project_repo is None:
             return
-        self.rooms_dock.bind_callbacks(self._panel_save_room, self._panel_delete_room)
-        self.props_dock.bind_callbacks(self._panel_save_segment, self._panel_save_node)
+        self.rooms_dock.bind_callbacks(
+            self._panel_save_room,
+            self._panel_delete_room,
+            get_project_data=self.project_repo.load_project,
+            on_save_node=self._persist_node,
+        )
+        self.props_dock.bind_callbacks(
+            self._panel_save_segment,
+            self._panel_save_node,
+            get_rooms=self.project_repo.list_rooms,
+        )
         self.calc_dock.set_project_repo(self.project_repo)
 
     def _load_current_project_into_ui(self) -> None:

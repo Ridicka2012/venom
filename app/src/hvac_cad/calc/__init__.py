@@ -7,10 +7,14 @@ from hvac_cad.calc.aerodynamics import (
 from hvac_cad.calc.air_exchange import (
     ROOM_TYPE_PRESETS,
     BuildingAirBalanceSummary,
+    ProjectRoomCoverageSummary,
     RoomTypeNormPreset,
     apply_room_type_preset,
     calculate_building_air_balance,
+    calculate_project_room_coverage,
     calculate_room_air_exchange,
+    distribute_room_norm_flows_to_nodes,
+    find_indoor_demand_nodes,
     get_room_type_preset,
     infer_room_type_from_name,
 )
@@ -25,6 +29,7 @@ from hvac_cad.calc.local_resistance import (
 __all__ = [
     "ROOM_TYPE_PRESETS",
     "BuildingAirBalanceSummary",
+    "ProjectRoomCoverageSummary",
     "RoomTypeNormPreset",
     "apply_room_type_preset",
     "calc_damper_zeta",
@@ -34,7 +39,10 @@ __all__ = [
     "calc_tee_zeta",
     "calculate_building_air_balance",
     "calculate_network_aerodynamics",
+    "calculate_project_room_coverage",
     "calculate_room_air_exchange",
+    "distribute_room_norm_flows_to_nodes",
+    "find_indoor_demand_nodes",
     "get_room_type_preset",
     "infer_room_type_from_name",
     "select_fans_for_network",

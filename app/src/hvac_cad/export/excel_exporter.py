@@ -6,7 +6,7 @@ from pathlib import Path
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 
-from hvac_cad.calc import calculate_network_aerodynamics, calculate_room_air_exchange
+from hvac_cad.calc import calculate_network_aerodynamics, calculate_project_room_coverage
 from hvac_cad.db.catalog_repo import CatalogRepository
 from hvac_cad.domain.project_models import ProjectData
 from hvac_cad.export.specification import build_equipment_specification
@@ -33,7 +33,10 @@ def export_project_to_excel(
     ws1["A1"].font = Font(name="Calibri", size=12, bold=True)
     headers1 = [
         "№ пом.", "Наименование", "Тип помещения", "S, м²", "H, м", "V, м³",
-        "Люди, чел.", "Кратн. П", "Кратн. В", "Приток, м³/ч", "Вытяжка, м³/ч", "Примечание",
+        "Люди, чел.", "Кратн. П", "Кратн. В",
+        "Приток норма, м³/ч", "Приток факт, м³/ч",
+        "Вытяжка норма, м³/ч", "Вытяжка факт, м³/ч",
+        "Статус сети", "Примечание",
     ]
     ws1.append(headers1)
     for col in range(1, len(headers1) + 1):
@@ -42,24 +45,50 @@ def export_project_to_excel(
         cell.font = header_font
         cell.border = border
         cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
-    tot_s = 0.0
-    tot_e = 0.0
-    for room in project.rooms:
-        res = calculate_room_air_exchange(room, update_room=True)
-        tot_s += res.required_supply_m3h
-        tot_e += res.required_exhaust_m3h
+
+    status_fills = {
+        "ok": PatternFill(start_color="E6F4EA", end_color="E6F4EA", fill_type="solid"),
+        "deficit": PatternFill(start_color="FCE8E6", end_color="FCE8E6", fill_type="solid"),
+        "unassigned": PatternFill(start_color="FCE8E6", end_color="FCE8E6", fill_type="solid"),
+        "excess": PatternFill(start_color="FEF7E0", end_color="FEF7E0", fill_type="solid"),
+    }
+    coverage = calculate_project_room_coverage(project, update_rooms=True)
+    for room, bal in zip(project.rooms, coverage.room_balances, strict=False):
         ws1.append([
-            room.number, room.name, res.room_type_label, room.area_m2, room.height_m, res.volume_m3,
-            room.occupants_count, room.supply_rate_1h, room.exhaust_rate_1h,
-            res.required_supply_m3h, res.required_exhaust_m3h, res.formula_note,
+            room.number,
+            room.name,
+            bal.room_type_label,
+            room.area_m2,
+            room.height_m,
+            bal.volume_m3,
+            room.occupants_count,
+            room.supply_rate_1h,
+            room.exhaust_rate_1h,
+            bal.required_supply_m3h,
+            bal.actual_supply_m3h,
+            bal.required_exhaust_m3h,
+            bal.actual_exhaust_m3h,
+            bal.status_text,
+            bal.formula_note,
         ])
-    ws1.append(["", "ИТОГО:", "", "", "", "", "", "", "", tot_s, tot_e, ""])
+        fill = status_fills.get(bal.status)
+        if fill is not None:
+            ws1.cell(row=ws1.max_row, column=14).fill = fill
+
+    ws1.append([
+        "", "ИТОГО:", "", "", "", "", "", "", "",
+        coverage.total_required_supply_m3h,
+        coverage.total_actual_supply_m3h,
+        coverage.total_required_exhaust_m3h,
+        coverage.total_actual_exhaust_m3h,
+        "", "",
+    ])
     for row in ws1.iter_rows(min_row=3, max_row=ws1.max_row, max_col=len(headers1)):
         for cell in row:
             cell.border = border
     ws1.cell(row=ws1.max_row, column=2).font = bold_font
-    ws1.cell(row=ws1.max_row, column=10).font = bold_font
-    ws1.cell(row=ws1.max_row, column=11).font = bold_font
+    for col_tot in (10, 11, 12, 13):
+        ws1.cell(row=ws1.max_row, column=col_tot).font = bold_font
     # --- Sheet 2: Equipment Specification ---
     ws2 = wb.create_sheet("Спецификация")
     ws2.append(["Спецификация оборудования, изделий и материалов (ГОСТ 21.110-2013)"])
@@ -94,7 +123,10 @@ def export_project_to_excel(
     fittings = {f.id: f for f in catalog_repo.list_fittings() if f.id is not None} if catalog_repo else {}
     silencers = {s.id: s for s in catalog_repo.list_silencers() if s.id is not None} if catalog_repo else {}
     for sys_obj in project.systems:
-        sys_nodes = [n for n in project.nodes if n.system_id == sys_obj.id]
+        sys_nodes = [
+            n for n in project.nodes
+            if n.system_id == sys_obj.id or n.exhaust_system_id == sys_obj.id
+        ]
         sys_segs = [s for s in project.segments if s.system_id == sys_obj.id]
         if not sys_nodes or not sys_segs:
             continue

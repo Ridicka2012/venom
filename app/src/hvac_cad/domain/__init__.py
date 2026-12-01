@@ -4,6 +4,7 @@ from hvac_cad.domain.calc_models import (
     BranchAeroResult,
     FanSelectionCandidate,
     NetworkAeroResult,
+    RoomActualAirBalance,
     RoomAirExchangeResult,
     SegmentAeroResult,
 )
@@ -53,6 +54,7 @@ __all__ = [
     "ProjectData",
     "ProjectMeta",
     "Room",
+    "RoomActualAirBalance",
     "RoomAirExchangeResult",
     "RoomType",
     "SegmentAeroResult",

@@ -726,6 +726,7 @@ class PropertiesDock(QDockWidget):
         self._current_item: DuctGraphicsItem | NodeGraphicsItem | None = None
         self._on_save_segment = None
         self._on_save_node = None
+        self._get_rooms = None
         self._reducer_mode = False
         self._red_axis: tuple[float, float] = (1.0, 0.0)
         root = QWidget()
@@ -753,6 +754,11 @@ class PropertiesDock(QDockWidget):
         self._zeta_extra_spin.setDecimals(2)
         # Node fields
         self._node_label_edit = QLineEdit()
+        self._node_room_combo = QComboBox()
+        self._node_room_combo.setToolTip(
+            "Привязка воздухораспределителя, вытяжного зонта или конца ветки к помещению.\n"
+            "Позволяет сверять фактический расход сети с нормой СП 60.13330 в таблице помещений."
+        )
         self._node_flow_spin = QDoubleSpinBox()
         self._node_flow_spin.setRange(0.0, 500_000.0)
         self._node_flow_spin.setDecimals(0)
@@ -870,6 +876,7 @@ class PropertiesDock(QDockWidget):
         self._form.addRow("Расход участка:", self._seg_flow_spin)
         self._form.addRow("Доп. КМС (ζ):", self._zeta_extra_spin)
         self._form.addRow("Маркировка узла:", self._node_label_edit)
+        self._form.addRow("Помещение:", self._node_room_combo)
         self._form.addRow("Расход воздуха:", self._node_flow_spin)
         self._form.addRow("Транзитный расход:", self._transit_flow_label)
         self._form.addRow("Конец ветки:", self._end_elbow_chk)
@@ -908,10 +915,32 @@ class PropertiesDock(QDockWidget):
         self._set_elbow_damper_fields_visible(False, False)
         self._show_row(self._transit_flow_label, False)
         self._show_row(self._end_elbow_chk, False)
+        self._show_row(self._node_room_combo, False)
         self.setWidget(root)
-    def bind_callbacks(self, on_save_segment, on_save_node) -> None:
+    def bind_callbacks(self, on_save_segment, on_save_node, get_rooms=None) -> None:
         self._on_save_segment = on_save_segment
         self._on_save_node = on_save_node
+        self._get_rooms = get_rooms
+
+    def refresh_rooms_choices(self) -> None:
+        """Обновить список помещений в выпадающем списке для текущего выбранного узла."""
+        self._node_room_combo.blockSignals(True)
+        cur_data = self._node_room_combo.currentData()
+        if isinstance(self._current_item, NodeGraphicsItem):
+            cur_data = self._current_item.node.room_id or 0
+        self._node_room_combo.clear()
+        self._node_room_combo.addItem("— Не привязано —", 0)
+        rooms = self._get_rooms() if callable(self._get_rooms) else []
+        for r in rooms:
+            if r.id is None:
+                continue
+            self._node_room_combo.addItem(
+                f"{r.number} — {r.name} (П:{r.calc_supply_m3h:.0f} / В:{r.calc_exhaust_m3h:.0f} м³/ч)",
+                int(r.id),
+            )
+        idx = self._node_room_combo.findData(int(cur_data) if cur_data else 0)
+        self._node_room_combo.setCurrentIndex(idx if idx >= 0 else 0)
+        self._node_room_combo.blockSignals(False)
     # ------------------------------------------------------------------
     # Вспомогательное
     # ------------------------------------------------------------------
@@ -1083,6 +1112,7 @@ class PropertiesDock(QDockWidget):
             self._header.setText(f"Участок воздуховода #{seg.id or '-'}")
             self._set_duct_fields_visible(True)
             self._set_node_fields_visible(False, show_flow=False)
+            self._show_row(self._node_room_combo, False)
             self._show_row(self._transit_flow_label, False)
             self._show_row(self._end_elbow_chk, False)
             self._set_box_fields_visible(False, False, False)
@@ -1136,18 +1166,32 @@ class PropertiesDock(QDockWidget):
                 self._header.setText(f"Крестовина (узел #{node.id or '-'})")
             elif is_box:
                 self._header.setText(f"{_box_title(node)} #{node.id or '-'}")
+            elif node.node_type == NodeType.TERMINAL:
+                t_info = sc.terminal_item(node) if (sc and hasattr(sc, "terminal_item")) else None
+                if t_info is not None:
+                    self._header.setText(f"{t_info.model_name} #{node.id or '-'}")
+                else:
+                    self._header.setText(f"Воздухораспределитель #{node.id or '-'}")
             else:
                 self._header.setText(f"Узел сети ({node.node_type.value}) #{node.id or '-'}")
             self._set_duct_fields_visible(False)
             is_fan = node.node_type == NodeType.FAN
             is_equip_capacity = is_unit or is_fan
             root_ids = sc._current_root_ids() if (sc and hasattr(sc, "_current_root_ids")) else set()
+            is_outdoor_port_end = any(
+                it.segment.start_port in (UnitPort.INTAKE, UnitPort.DISCHARGE)
+                or it.segment.end_port in (UnitPort.INTAKE, UnitPort.DISCHARGE)
+                for it in incident_ducts
+            )
             is_branch_end = (
                 len(incident_ducts) <= 1
                 and node.node_type in (NodeType.OPEN_END, NodeType.TERMINAL)
                 and node.id not in root_ids
+                and not is_outdoor_port_end
             )
-            is_demand_sink = node.node_type in (NodeType.TERMINAL, NodeType.UMBRELLA) or is_branch_end
+            is_demand_sink = (
+                node.node_type in (NodeType.TERMINAL, NodeType.UMBRELLA) or is_branch_end
+            ) and not is_outdoor_port_end
             show_flow = is_equip_capacity or is_demand_sink
             show_transit = (not show_flow) and len(incident_ducts) >= 1
             show_end_elbow = (
@@ -1171,6 +1215,9 @@ class PropertiesDock(QDockWidget):
                     )
 
             self._set_node_fields_visible(True, show_flow=show_flow)
+            self._show_row(self._node_room_combo, is_demand_sink)
+            if is_demand_sink:
+                self.refresh_rooms_choices()
             self._show_row(self._transit_flow_label, show_transit)
             if show_transit:
                 tr_val = max((float(it.segment.flow_m3h) for it in incident_ducts), default=0.0)
@@ -1182,6 +1229,18 @@ class PropertiesDock(QDockWidget):
             self._set_box_fields_visible(is_box, is_collector or is_umbrella, is_unit, is_erv=is_erv)
             self._node_label_edit.setText(node.label)
             self._node_flow_spin.setValue(node.flow_m3h)
+            if node.node_type == NodeType.TERMINAL:
+                t_info = sc.terminal_item(node) if (sc and hasattr(sc, "terminal_item")) else None
+                if t_info is not None:
+                    self._fitting_info.setText(
+                        f"Модель: {t_info.model_name}\n"
+                        f"Изготовитель: {t_info.manufacturer_name or CATALOG_MANUFACTURER}\n"
+                        f"Монтаж: {t_info.mounting_type}\n"
+                        f"Присоединение: Ø{t_info.connection_diameter_mm} мм\n"
+                        f"Рабочий диапазон: {t_info.min_flow_m3h:.0f}–{t_info.max_flow_m3h:.0f} м³/ч\n"
+                        f"КМС (ζ): {t_info.default_zeta:.2f} | Шум: {t_info.noise_dba_nom:.0f} дБА"
+                    )
+                    self._fitting_info.setVisible(True)
             if elbow_info is not None:
                 ang_int, e_diam, e_len = elbow_info
                 self._elbow_angle_combo.blockSignals(True)
@@ -1402,6 +1461,9 @@ class PropertiesDock(QDockWidget):
             item = self._current_item
             node = item.node
             node.label = self._node_label_edit.text().strip()
+            if not self._node_room_combo.isHidden():
+                raw_rid = self._node_room_combo.currentData()
+                node.room_id = int(raw_rid) if (raw_rid is not None and int(raw_rid) > 0) else None
             if not self._node_flow_spin.isHidden():
                 node.flow_m3h = float(self._node_flow_spin.value())
             if not self._end_elbow_chk.isHidden():

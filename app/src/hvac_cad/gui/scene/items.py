@@ -34,7 +34,14 @@ from PySide6.QtWidgets import (
 )
 
 from hvac_cad.domain.duct_kinds import is_flexible_segment
-from hvac_cad.domain.enums import BOX_NODE_TYPES, UNIT_NODE_TYPES, DuctRenderMode, NodeType, UnitPort
+from hvac_cad.domain.enums import (
+    BOX_NODE_TYPES,
+    UNIT_NODE_TYPES,
+    DuctRenderMode,
+    NodeType,
+    TerminalKind,
+    UnitPort,
+)
 from hvac_cad.domain.project_models import DuctSegment, NetworkNode
 from hvac_cad.gui.scene.box_geometry import (
     BOX_TITLES,
@@ -1406,15 +1413,25 @@ class NodeGraphicsItem(QGraphicsItem):
             painter.setBrush(QBrush(self.color))
             painter.drawPolygon(tri)
         elif nt == NodeType.TERMINAL:
-            r = 140.0
-            painter.setBrush(QBrush(QColor("#FFFFFF")))
-            painter.drawRect(QRectF(-r, -r, 2 * r, 2 * r))
-            painter.drawLine(QPointF(-r, -r), QPointF(r, r))
-            painter.drawLine(QPointF(-r, r), QPointF(r, -r))
             sc = self.scene()
-            if sc is not None and hasattr(sc, "is_node_auto_end_elbow") and sc.is_node_auto_end_elbow(self.node):
-                painter.setBrush(Qt.BrushStyle.NoBrush)
-                painter.drawEllipse(QPointF(0, 0), r * 0.62, r * 0.62)
+            t_info = sc.terminal_item(self.node) if (sc is not None and hasattr(sc, "terminal_item")) else None
+            painter.setBrush(QBrush(QColor("#FFFFFF")))
+            if t_info is not None and t_info.kind == TerminalKind.GRILLE:
+                hw, hh = 150.0, 95.0
+                painter.drawRect(QRectF(-hw, -hh, 2 * hw, 2 * hh))
+                for y_slat in (-hh * 0.45, 0.0, hh * 0.45):
+                    painter.drawLine(QPointF(-hw * 0.78, y_slat), QPointF(hw * 0.78, y_slat))
+                if sc is not None and hasattr(sc, "is_node_auto_end_elbow") and sc.is_node_auto_end_elbow(self.node):
+                    painter.setBrush(Qt.BrushStyle.NoBrush)
+                    painter.drawEllipse(QPointF(0, 0), hh * 0.72, hh * 0.72)
+            else:
+                r = 140.0
+                painter.drawRect(QRectF(-r, -r, 2 * r, 2 * r))
+                painter.drawLine(QPointF(-r, -r), QPointF(r, r))
+                painter.drawLine(QPointF(-r, r), QPointF(r, -r))
+                if sc is not None and hasattr(sc, "is_node_auto_end_elbow") and sc.is_node_auto_end_elbow(self.node):
+                    painter.setBrush(Qt.BrushStyle.NoBrush)
+                    painter.drawEllipse(QPointF(0, 0), r * 0.62, r * 0.62)
         elif nt == NodeType.REDUCER:
             self._paint_reducer(painter, selected)
         elif nt == NodeType.SILENCER:

@@ -149,9 +149,29 @@ def build_equipment_specification(
         if node.node_type == NodeType.TERMINAL:
             if node.terminal_catalog_id and node.terminal_catalog_id in terms_by_id:
                 t = terms_by_id[node.terminal_catalog_id]
+                raw = t.model_name.strip()
+                parts = raw.split()
+                code_idx = next(
+                    (
+                        i
+                        for i, tok in enumerate(parts)
+                        if i > 0 and any(ch.isupper() or ch.isdigit() for ch in tok) and (
+                            "-" in tok or tok.isupper()
+                        )
+                    ),
+                    None,
+                )
+                if code_idx is not None:
+                    desc_prefix = " ".join(parts[:code_idx])
+                    short_code = " ".join(parts[code_idx:])
+                    spec_name = f"{desc_prefix} Ø{t.connection_diameter_mm}"
+                    spec_model = short_code
+                else:
+                    spec_name = f"Воздухораспределитель Ø{t.connection_diameter_mm}"
+                    spec_model = raw
                 key = (
-                    f"Воздухораспределитель Ø{t.connection_diameter_mm}",
-                    t.model_name,
+                    spec_name,
+                    spec_model,
                     t.manufacturer_name or CATALOG_MANUFACTURER,
                 )
             else:

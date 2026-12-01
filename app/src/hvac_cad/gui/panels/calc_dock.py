@@ -15,7 +15,11 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from hvac_cad.calc import calculate_network_aerodynamics, select_fans_for_network
+from hvac_cad.calc import (
+    calculate_network_aerodynamics,
+    calculate_project_room_coverage,
+    select_fans_for_network,
+)
 from hvac_cad.db.catalog_repo import CatalogRepository
 from hvac_cad.db.project_repo import ProjectRepository
 from hvac_cad.domain.calc_models import FanSelectionCandidate, NetworkAeroResult
@@ -113,7 +117,8 @@ class CalcDock(QDockWidget):
         # Persist updated segment flows
         for seg in segments:
             self.project_repo.save_segment(seg)
-        self._render_aero_result(aero)
+        cov = calculate_project_room_coverage(self.project_repo.load_project(), update_rooms=False)
+        self._render_aero_result(aero, extra_warnings=cov.warnings)
         # Fan selection
         pref_diam = segments[0].diameter_mm if segments else None
         candidates = select_fans_for_network(
@@ -128,7 +133,11 @@ class CalcDock(QDockWidget):
         self._render_fan_candidates(candidates)
         self.network_recalculated.emit()
         return aero
-    def _render_aero_result(self, aero: NetworkAeroResult) -> None:
+    def _render_aero_result(
+        self,
+        aero: NetworkAeroResult,
+        extra_warnings: list[str] | None = None,
+    ) -> None:
         self._summary_lbl.setText(
             f"Система {aero.system_code}: L = {aero.total_flow_m3h:.0f} м³/ч | "
             f"ΔP гл. кольца = {aero.main_ring_loss_pa:.1f} Па | "
@@ -161,8 +170,11 @@ class CalcDock(QDockWidget):
             for c, val in enumerate(vals):
                 self._branch_table.setItem(r, c, QTableWidgetItem(val))
         self._warn_list.clear()
-        if aero.warnings:
-            self._warn_list.addItems(aero.warnings)
+        all_warnings = list(aero.warnings)
+        if extra_warnings:
+            all_warnings.extend(extra_warnings)
+        if all_warnings:
+            self._warn_list.addItems(all_warnings)
         else:
             self._warn_list.addItem("Замечаний по СП 60.13330.2020 не выявлено.")
     def _render_fan_candidates(self, candidates: list[FanSelectionCandidate]) -> None:

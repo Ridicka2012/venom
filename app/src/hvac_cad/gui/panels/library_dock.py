@@ -90,7 +90,8 @@ class LibraryDock(QDockWidget):
         self._tree.clear()
 
         cat_diff = QTreeWidgetItem(["Диффузоры и анемостаты"])
-        cat_grille = QTreeWidgetItem(["Вентиляционные решётки"])
+        cat_supply_grille = QTreeWidgetItem(["Приточные решётки"])
+        cat_exhaust_grille = QTreeWidgetItem(["Вытяжные решётки"])
         cat_valve = QTreeWidgetItem(["Регулирующие клапаны"])
         cat_fan = QTreeWidgetItem(["Вентиляторы"])
         cat_sil = QTreeWidgetItem(["Шумоглушители"])
@@ -125,7 +126,11 @@ class LibraryDock(QDockWidget):
             if term.kind == TerminalKind.DIFFUSER:
                 cat_diff.addChild(item)
             elif term.kind == TerminalKind.GRILLE:
-                cat_grille.addChild(item)
+                low_name = term.model_name.lower()
+                if "вытяж" in low_name or "амр" in low_name:
+                    cat_exhaust_grille.addChild(item)
+                else:
+                    cat_supply_grille.addChild(item)
             else:
                 cat_valve.addChild(item)
 
@@ -219,6 +224,15 @@ class LibraryDock(QDockWidget):
             item.setData(0, Qt.ItemDataRole.UserRole, payload)
             cat_units.addChild(item)
 
-        for parent_item in (cat_diff, cat_grille, cat_valve, cat_fan, cat_sil, cat_fit, cat_units):
+        for parent_item in (
+            cat_diff,
+            cat_supply_grille,
+            cat_exhaust_grille,
+            cat_valve,
+            cat_fan,
+            cat_sil,
+            cat_fit,
+            cat_units,
+        ):
             self._tree.addTopLevelItem(parent_item)
             parent_item.setExpanded(parent_item is not cat_sil)
