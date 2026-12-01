@@ -31,7 +31,13 @@ from hvac_cad.domain.arktos_data import (
     tee_dimensions_mm,
 )
 from hvac_cad.domain.duct_kinds import is_flexible_segment, roughness_for
-from hvac_cad.domain.enums import HeaterType, NodeType, ReducerFlatSide, ReducerType
+from hvac_cad.domain.enums import (
+    HeaterType,
+    NodeType,
+    ReducerFlatSide,
+    ReducerType,
+    UnitPort,
+)
 from hvac_cad.domain.project_models import (
     DEFAULT_COLLECTOR_ZETA,
     DEFAULT_HEATER_LOSS_PA,
