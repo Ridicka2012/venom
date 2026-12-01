@@ -20,6 +20,7 @@ from hvac_cad.calc.air_exchange import (
 )
 from hvac_cad.calc.fan_selection import select_fans_for_network
 from hvac_cad.calc.local_resistance import (
+    calc_cross_zeta,
     calc_damper_zeta,
     calc_elbow_zeta,
     calc_reducer_zeta,
@@ -32,6 +33,7 @@ __all__ = [
     "ProjectRoomCoverageSummary",
     "RoomTypeNormPreset",
     "apply_room_type_preset",
+    "calc_cross_zeta",
     "calc_damper_zeta",
     "calc_elbow_zeta",
     "calc_friction_factor_altshul",

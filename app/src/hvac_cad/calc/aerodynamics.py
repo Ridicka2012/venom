@@ -5,6 +5,7 @@ import math
 from collections import deque
 
 from hvac_cad.calc.local_resistance import (
+    calc_cross_zeta,
     calc_damper_zeta,
     calc_elbow_zeta,
     calc_reducer_zeta,
@@ -16,9 +17,23 @@ from hvac_cad.config import (
     DEFAULT_BRANCH_IMBALANCE_LIMIT_PCT,
     DEFAULT_ELBOW_RADIUS_RATIO,
 )
-from hvac_cad.domain.calc_models import BranchAeroResult, NetworkAeroResult, SegmentAeroResult
-from hvac_cad.domain.catalog_models import FittingCatalogItem, SilencerCatalogItem, TerminalCatalogItem
-from hvac_cad.domain.enums import UNIT_NODE_TYPES, NodeType, SystemType, UnitPort
+from hvac_cad.domain.calc_models import (
+    BranchAeroResult,
+    NetworkAeroResult,
+    SegmentAeroResult,
+)
+from hvac_cad.domain.catalog_models import (
+    FittingCatalogItem,
+    SilencerCatalogItem,
+    TerminalCatalogItem,
+)
+from hvac_cad.domain.enums import (
+    UNIT_NODE_TYPES,
+    NodeType,
+    ReducerType,
+    SystemType,
+    UnitPort,
+)
 from hvac_cad.domain.project_models import (
     DEFAULT_COLLECTOR_ZETA,
     DEFAULT_UMBRELLA_ZETA,
@@ -108,6 +123,48 @@ def _angle_between_vectors_deg(v1: tuple[float, float], v2: tuple[float, float])
     return math.degrees(math.acos(dot))
 
 
+def _collect_subtree_nodes(
+    start_id: int,
+    children_segs: dict[int, list[tuple[int, DuctSegment]]],
+) -> list[int]:
+    out: list[int] = []
+    q: deque[int] = deque([start_id])
+    while q:
+        cur = q.popleft()
+        out.append(cur)
+        for ch_id, _ in children_segs.get(cur, []):
+            q.append(ch_id)
+    return out
+
+
+def _is_outdoor_series_chain(
+    start_id: int,
+    sys_nodes: dict[int, NetworkNode],
+    children_segs: dict[int, list[tuple[int, DuctSegment]]],
+    terminals_by_id: dict[int, TerminalCatalogItem],
+) -> bool:
+    """Check if a root branch of an inline FAN is an unbranched outdoor intake/discharge line."""
+    cur = start_id
+    while True:
+        node = sys_nodes[cur]
+        kids = children_segs.get(cur, [])
+        if len(kids) > 1 or node.node_type in (NodeType.COLLECTOR, NodeType.UMBRELLA):
+            return False
+        if not kids:
+            if node.room_id is not None:
+                return False
+            if node.node_type == NodeType.OPEN_END and node.flow_m3h <= 0.0:
+                return True
+            if node.node_type == NodeType.TERMINAL and node.terminal_catalog_id in terminals_by_id:
+                m_low = terminals_by_id[node.terminal_catalog_id].model_name.lower()
+                if "наруж" in m_low or "арн" in m_low or "фасад" in m_low:
+                    return True
+            return False
+        if node.node_type in (NodeType.TERMINAL, NodeType.UMBRELLA):
+            return False
+        cur = kids[0][0]
+
+
 def calculate_network_aerodynamics(
     system: VentSystem,
     nodes: list[NetworkNode],
@@ -121,7 +178,7 @@ def calculate_network_aerodynamics(
 ) -> NetworkAeroResult:
     """Perform full aerodynamic calculation of a tree-structured round duct network.
 
-    Equations (SP 60.13330.2020, Sec. 7.11):
+    Equations (SP 60.13330.2020, Sec. 7.11 & Idelchik):
     - Cross-sectional area: F = pi * D^2 / 4  [m^2]
     - Air velocity:         v = L / (3600 * F) [m/s]
     - Reynolds number:      Re = v * D / nu
@@ -130,22 +187,11 @@ def calculate_network_aerodynamics(
     - Local losses:         dP_loc = sum(zeta) * P_dyn [Pa]
     - Total segment loss:   dP_seg = dP_lin + dP_loc [Pa]
     - Branch imbalance:     delta = (dP_main - dP_branch) / dP_main * 100% (<= 10% per SP 60.13330)
-
-    Шумоглушитель (узел SILENCER): его КМС прибавляется к участку, ведущему в узел,
-    а из длины двух соседних труб вычитается по половине длины глушителя.
-
-    Коллектор (узел COLLECTOR): КМС слияния потоков (по умолчанию 1.0) прибавляется
-    к участку, ведущему в коллектор со стороны корня; сам коллектор тройником
-    и переходом диаметра не считается.
-
-    Установка (ПВУ, приточная установка): если она есть в системе, то она корень расчёта;
-    её потеря давления прибавляется к ΔP главного кольца.
     """
     terminals_by_id = terminals_by_id or {}
     fittings_by_id = fittings_by_id or {}
     silencers_by_id = silencers_by_id or {}
 
-    # В систему входят её узлы и узлы-ПВУ, где она указана второй (вытяжной) системой
     sys_nodes = {
         n.id: n
         for n in nodes
@@ -193,7 +239,10 @@ def calculate_network_aerodynamics(
     elif fan_nodes:
         root_node = fan_nodes[0]
     else:
-        open_nodes = [n for n in sys_nodes.values() if n.node_type == NodeType.OPEN_END]
+        open_nodes = [
+            n for n in sys_nodes.values()
+            if n.node_type == NodeType.OPEN_END and n.room_id is None and n.flow_m3h <= 0.0
+        ] or [n for n in sys_nodes.values() if n.node_type == NodeType.OPEN_END]
         if open_nodes:
             root_node = open_nodes[0]
         else:
@@ -208,7 +257,6 @@ def calculate_network_aerodynamics(
                 root_node = non_term[0] if non_term else next(iter(sys_nodes.values()))
         warnings.append("В сети отсутствует узел вентилятора — расчёт выполнен от крайнего узла.")
 
-    # Глушители, которых нет в справочнике
     for n in sys_nodes.values():
         if n.node_type == NodeType.SILENCER and (
             n.silencer_catalog_id is None or n.silencer_catalog_id not in silencers_by_id
@@ -250,20 +298,32 @@ def calculate_network_aerodynamics(
     if len(visited) < len(sys_nodes):
         warnings.append("Некоторые узлы сети не связаны с вентилятором и исключены из расчёта.")
 
+    # Detect inline FAN with a series outdoor suction/discharge line on one side
+    series_outdoor_nodes: set[int] = set()
+    root_kids = children_segs[root_node.id]  # type: ignore[index]
+    if root_node.node_type == NodeType.FAN and len(root_kids) == 2:
+        c0_out = _is_outdoor_series_chain(root_kids[0][0], sys_nodes, children_segs, terminals_by_id)
+        c1_out = _is_outdoor_series_chain(root_kids[1][0], sys_nodes, children_segs, terminals_by_id)
+        if c0_out and not c1_out:
+            series_outdoor_nodes = set(_collect_subtree_nodes(root_kids[0][0], children_segs))
+        elif c1_out and not c0_out:
+            series_outdoor_nodes = set(_collect_subtree_nodes(root_kids[1][0], children_segs))
+
     # Step A: Distribute airflows bottom-up (leaves -> root)
     subtree_flow: dict[int, float] = {}
     for nid in reversed(bfs_order):
+        if nid in series_outdoor_nodes:
+            subtree_flow[nid] = 0.0
+            continue
         node = sys_nodes[nid]
-        kids = children_segs[nid]
+        kids = [k for k in children_segs[nid] if k[0] not in series_outdoor_nodes]
         if not kids:
-            # Leaf node (terminal, open end, or umbrella; equipment capacity is not a room sink)
             if node.node_type in (NodeType.FAN, NodeType.ERV, NodeType.SUPPLY_UNIT, NodeType.COLLECTOR):
                 subtree_flow[nid] = 0.0
             else:
                 subtree_flow[nid] = max(0.0, node.flow_m3h)
         else:
             total_kids_flow = sum(subtree_flow[c_id] for c_id, _ in kids)
-            # If an intermediate node also has a direct terminal flow, include it
             if node.node_type in (NodeType.TERMINAL, NodeType.UMBRELLA):
                 total_kids_flow += max(0.0, node.flow_m3h)
             subtree_flow[nid] = total_kids_flow
@@ -273,6 +333,14 @@ def calculate_network_aerodynamics(
                 seg.flow_m3h = round(subtree_flow[nid], 2)
 
     total_flow = subtree_flow.get(root_node.id, 0.0)  # type: ignore[arg-type]
+
+    # Propagate total_flow in series through the inline fan's outdoor suction/discharge line
+    if series_outdoor_nodes:
+        for nid in series_outdoor_nodes:
+            subtree_flow[nid] = total_flow
+            if nid in parent_seg and auto_distribute_flows:
+                _, seg = parent_seg[nid]
+                seg.flow_m3h = round(total_flow, 2)
 
     # Проверка паспортной производительности установок и вентиляторов (м³/ч)
     for eq in sys_nodes.values():
@@ -309,9 +377,13 @@ def calculate_network_aerodynamics(
         node_u = sys_nodes[u]
         node_v = sys_nodes[v]
 
+        is_outdoor_side = v in series_outdoor_nodes
+        # True when real airflow moves u -> v; False when real airflow moves v -> u
+        flows_u_to_v = (system.system_type == SystemType.SUPPLY) ^ is_outdoor_side
+        eff_sys_type = SystemType.SUPPLY if flows_u_to_v else SystemType.EXHAUST
+
         flow_m3h = seg.flow_m3h
         diameter_m = seg.diameter_mm / 1000.0
-        # Длина без зон глушителей на концах участка
         length_m = effective_segment_length_mm(seg, sys_nodes, silencers_by_id) / 1000.0
         roughness_m = seg.roughness_mm / 1000.0
 
@@ -329,8 +401,7 @@ def calculate_network_aerodynamics(
         # Collect local resistance coefficients zeta referenced to THIS segment's dynamic pressure
         zeta_sum = max(0.0, seg.zeta_extra)
 
-        # 1) Tee loss at parent node u if u is a junction with >= 2 outgoing branches
-        #    (коллектор и установки тройником не считаются)
+        # 1) Tee / Cross loss at parent node u if u is a branching junction (>= 2 outgoing branches)
         if u in parent_seg and len(children_segs[u]) >= 2 and not node_u.is_box:
             grand_u, incoming_seg = parent_seg[u]
             vec_in = _node_direction_vector(sys_nodes[grand_u], node_u)
@@ -338,18 +409,42 @@ def calculate_network_aerodynamics(
             turn_angle = _angle_between_vectors_deg(vec_in, vec_out)
             is_branch = turn_angle >= 30.0
 
+            # Identify straight-through child segment at node u (smallest turn angle < 30°)
+            straight_seg: DuctSegment | None = None
+            best_ang = 180.0
+            for sib_v, sib_seg in children_segs[u]:
+                sib_ang = _angle_between_vectors_deg(
+                    vec_in, _node_direction_vector(node_u, sys_nodes[sib_v])
+                )
+                if sib_ang < best_ang:
+                    best_ang = sib_ang
+                    if sib_ang < 30.0:
+                        straight_seg = sib_seg
+
             if node_u.zeta_override is not None:
-                zeta_tee = node_u.zeta_override
+                zeta_junc = node_u.zeta_override
+            elif len(children_segs[u]) >= 3 or node_u.node_type == NodeType.CROSS:
+                zeta_junc = calc_cross_zeta(
+                    system_type=eff_sys_type,
+                    is_branch=is_branch,
+                    flow_common_m3h=incoming_seg.flow_m3h,
+                    flow_child_m3h=flow_m3h,
+                    flow_straight_m3h=straight_seg.flow_m3h if straight_seg is not None else 0.0,
+                    d_common_mm=incoming_seg.diameter_mm,
+                    d_child_mm=seg.diameter_mm,
+                    d_straight_mm=straight_seg.diameter_mm if straight_seg is not None else None,
+                )
             else:
-                zeta_tee = calc_tee_zeta(
-                    system_type=system.system_type,
+                zeta_junc = calc_tee_zeta(
+                    system_type=eff_sys_type,
                     is_branch=is_branch,
                     flow_common_m3h=incoming_seg.flow_m3h,
                     flow_child_m3h=flow_m3h,
                     d_common_mm=incoming_seg.diameter_mm,
                     d_child_mm=seg.diameter_mm,
+                    d_straight_mm=straight_seg.diameter_mm if straight_seg is not None else None,
                 )
-            zeta_sum += zeta_tee
+            zeta_sum += zeta_junc
 
         # 2) Diameter transition loss at u if incoming segment had different diameter (and not already tee)
         if u in parent_seg and len(children_segs[u]) == 1 and not node_u.is_box:
@@ -357,21 +452,17 @@ def calculate_network_aerodynamics(
             if incoming_seg.diameter_mm != seg.diameter_mm:
                 if node_u.zeta_override is not None:
                     zeta_red = node_u.zeta_override
-                elif node_u.fitting_catalog_id and node_u.fitting_catalog_id in fittings_by_id:
-                    zeta_red = fittings_by_id[node_u.fitting_catalog_id].default_zeta
                 else:
-                    # Direction of real airflow matters for diffuser vs confuser:
-                    # SUPPLY: air flows u -> v; EXHAUST: air flows v -> u
-                    if system.system_type == SystemType.SUPPLY:
-                        zeta_red = calc_reducer_zeta(incoming_seg.diameter_mm, seg.diameter_mm)
+                    is_ecc = getattr(node_u, "reducer_type", ReducerType.CENTRAL) == ReducerType.SIDE
+                    if flows_u_to_v:
+                        zeta_red = calc_reducer_zeta(
+                            incoming_seg.diameter_mm, seg.diameter_mm, is_eccentric=is_ecc
+                        )
                     else:
-                        # Air flows v -> u, convert upstream loss to seg velocity (v)
-                        # Here downstream of real flow is incoming_seg, so compute at seg:
-                        zeta_red = calc_reducer_zeta(seg.diameter_mm, incoming_seg.diameter_mm)
-                        # Re-reference from incoming_seg velocity to seg velocity
-                        area_in = incoming_seg.diameter_mm ** 2
-                        area_seg = seg.diameter_mm ** 2
-                        zeta_red = zeta_red * ((area_seg / area_in) ** 2)
+                        zeta_at_in = calc_reducer_zeta(
+                            seg.diameter_mm, incoming_seg.diameter_mm, is_eccentric=is_ecc
+                        )
+                        zeta_red = zeta_at_in * ((seg.diameter_mm / incoming_seg.diameter_mm) ** 4)
                 zeta_sum += zeta_red
 
         # 3) Downstream node v local resistance (elbow, terminal, silencer, open end, collector)
@@ -390,13 +481,14 @@ def calculate_network_aerodynamics(
             else:
                 zeta_sum += calc_elbow_zeta(90.0, DEFAULT_ELBOW_RADIUS_RATIO)
         elif node_v.node_type == NodeType.SILENCER:
-            # КМС глушителя относится к скорости в присоединённом воздуховоде
             if node_v.zeta_override is not None:
                 zeta_sum += node_v.zeta_override
             else:
-                sil = None
-                if node_v.silencer_catalog_id is not None:
-                    sil = silencers_by_id.get(node_v.silencer_catalog_id)
+                sil = (
+                    silencers_by_id.get(node_v.silencer_catalog_id)
+                    if node_v.silencer_catalog_id is not None
+                    else None
+                )
                 zeta_sum += sil.default_zeta if sil is not None else DEFAULT_SILENCER_ZETA
         elif node_v.node_type == NodeType.DAMPER:
             if node_v.zeta_override is not None:
@@ -409,11 +501,11 @@ def calculate_network_aerodynamics(
                     f"({node_v.damper_angle_deg:.0f}°) — резкий рост потерь давления."
                 )
         elif node_v.node_type == NodeType.COLLECTOR:
-            # Слияние потоков в коллекторе: КМС отнесён к скорости в трубе, ведущей в коллектор
-            if node_v.zeta_override is not None:
-                zeta_sum += node_v.zeta_override
-            else:
-                zeta_sum += DEFAULT_COLLECTOR_ZETA
+            zeta_sum += (
+                node_v.zeta_override
+                if node_v.zeta_override is not None
+                else DEFAULT_COLLECTOR_ZETA
+            )
         elif node_v.node_type == NodeType.UMBRELLA:
             zeta_sum += (
                 node_v.zeta_override
@@ -425,14 +517,32 @@ def calculate_network_aerodynamics(
                 zeta_sum += node_v.zeta_override
             elif node_v.terminal_catalog_id and node_v.terminal_catalog_id in terminals_by_id:
                 term = terminals_by_id[node_v.terminal_catalog_id]
-                zeta_sum += term.default_zeta
+                d_term = int(term.connection_diameter_mm)
+                if d_term > 0 and d_term != seg.diameter_mm:
+                    scale_v2 = (seg.diameter_mm / d_term) ** 4
+                    if flows_u_to_v:
+                        trans_z = calc_reducer_zeta(seg.diameter_mm, d_term) * scale_v2
+                    else:
+                        trans_z = calc_reducer_zeta(d_term, seg.diameter_mm)
+                    zeta_sum += term.default_zeta * scale_v2 + trans_z
+                    warnings.append(
+                        f"Узел '{node_v.label or v}' ({term.model_name}, Ø{d_term}): "
+                        f"подключён к трубе Ø{seg.diameter_mm} мм без перехода (учтено пересчётом КМС)."
+                    )
+                else:
+                    zeta_sum += term.default_zeta
                 if flow_m3h > term.max_flow_m3h:
                     warnings.append(
                         f"Узел '{node_v.label or v}': расход {flow_m3h:.0f} м³/ч превышает макс. "
                         f"паспортный {term.max_flow_m3h:.0f} м³/ч для {term.model_name}."
                     )
+                elif 0.0 < flow_m3h < term.min_flow_m3h * 0.7:
+                    warnings.append(
+                        f"Узел '{node_v.label or v}': расход {flow_m3h:.0f} м³/ч существенно ниже "
+                        f"рабочего диапазона {term.min_flow_m3h:.0f}–{term.max_flow_m3h:.0f} м³/ч для {term.model_name}."
+                    )
             else:
-                zeta_sum += 2.5  # Типовой КМС решетки/диффузора
+                zeta_sum += 2.2  # Типовой КМС решётки/диффузора
             if not children_segs[v] and bool(getattr(node_v, "end_elbow_90", True)):
                 zeta_sum += calc_elbow_zeta(90.0, DEFAULT_ELBOW_RADIUS_RATIO)
         elif node_v.node_type == NodeType.OPEN_END:
@@ -445,7 +555,11 @@ def calculate_network_aerodynamics(
                 if angle >= 10.0:
                     zeta_sum += calc_elbow_zeta(angle, DEFAULT_ELBOW_RADIUS_RATIO)
             else:
-                zeta_sum += node_v.zeta_override if node_v.zeta_override is not None else 1.0
+                # Выпуск из открытого патрубка: ζ=1.0; вход во всасывающий патрубок: ζ=0.6 (Идельчик диагр. 3-1)
+                default_open_zeta = 1.0 if flows_u_to_v else 0.6
+                zeta_sum += (
+                    node_v.zeta_override if node_v.zeta_override is not None else default_open_zeta
+                )
                 if not children_segs[v] and bool(getattr(node_v, "end_elbow_90", True)):
                     zeta_sum += calc_elbow_zeta(90.0, DEFAULT_ELBOW_RADIUS_RATIO)
         elif node_v.node_type == NodeType.JUNCTION and len(children_segs[v]) == 1:
@@ -460,13 +574,15 @@ def calculate_network_aerodynamics(
         local_loss = zeta_sum * dyn_pressure
         total_loss = linear_loss + local_loss
 
-        if velocity_ms > 8.0 and len(children_segs[v]) == 0:
+        if velocity_ms > 5.0 and len(children_segs[v]) == 0 and not is_outdoor_side:
             warnings.append(
-                f"Участок {seg.id} (ответвление): повышенная скорость {velocity_ms:.1f} м/с (> 8 м/с)."
+                f"Участок {seg.id} (ответвление к ВРУ): скорость {velocity_ms:.1f} м/с > 5,0 м/с "
+                "(риск аэродинамического шума на решётке/диффузоре по СП 60.13330)."
             )
-        elif velocity_ms > 12.0:
+        elif velocity_ms > 7.0:
             warnings.append(
-                f"Участок {seg.id} (магистраль): повышенная скорость {velocity_ms:.1f} м/с (> 12 м/с)."
+                f"Участок {seg.id} (магистраль): скорость {velocity_ms:.1f} м/с > 7,0 м/с "
+                "(превышает рекомендуемые 5–7 м/с для жилых и общественных зданий; допустимо только для промвентиляции)."
             )
 
         seg_results_by_id[seg.id] = SegmentAeroResult(  # type: ignore[index]
@@ -487,8 +603,27 @@ def calculate_network_aerodynamics(
             total_loss_pa=round(total_loss, 2),
         )
 
-    # Step C: Trace branches from root to every leaf and find main ring
-    leaf_nodes = [nid for nid in bfs_order if not children_segs[nid] and nid in parent_seg]
+    # Compute series pressure drop of inline fan's outdoor suction/discharge line (if present)
+    outdoor_line_loss = 0.0
+    if series_outdoor_nodes:
+        for nid in series_outdoor_nodes:
+            if nid in parent_seg:
+                _, seg = parent_seg[nid]
+                if seg.id in seg_results_by_id:
+                    outdoor_line_loss += seg_results_by_id[seg.id].total_loss_pa  # type: ignore[index]
+        if outdoor_line_loss > 0.0:
+            warnings.insert(
+                0,
+                f"Внешняя линия всасывания/выброса вентилятора: потеря давления "
+                f"{outdoor_line_loss:.1f} Па прибавлена последовательно к ΔP главного кольца.",
+            )
+
+    # Step C: Trace indoor branches from root to every leaf and find main ring
+    leaf_nodes = [
+        nid
+        for nid in bfs_order
+        if not children_segs[nid] and nid in parent_seg and nid not in series_outdoor_nodes
+    ]
     branches: list[BranchAeroResult] = []
     for idx, leaf_id in enumerate(leaf_nodes, start=1):
         path_seg_ids: list[int] = []
@@ -524,8 +659,6 @@ def calculate_network_aerodynamics(
                     "(СП 60.13330 — требуется регулирующий дроссель-клапан)."
                 )
 
-    # Потеря давления установки прибавляется к потере давления сети (после увязки ветвей,
-    # чтобы она не искажала невязку: установка стоит на общем участке всех ветвей)
     unit_loss = 0.0
     if root_node.node_type in UNIT_NODE_TYPES:
         unit_loss = unit_loss_for_system_pa(root_node, system)
@@ -544,7 +677,7 @@ def calculate_network_aerodynamics(
         system_id=system.id or 0,
         system_code=system.code,
         total_flow_m3h=round(total_flow, 1),
-        main_ring_loss_pa=round(main_ring_loss + unit_loss, 2),
+        main_ring_loss_pa=round(main_ring_loss + outdoor_line_loss + unit_loss, 2),
         max_velocity_ms=round(max_velocity, 2),
         segments=ordered_seg_results,
         branches=branches,
