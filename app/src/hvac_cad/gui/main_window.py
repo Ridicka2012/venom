@@ -266,12 +266,6 @@ class MainWindow(QMainWindow):
         self._grid_chk.toggled.connect(self._toggle_grid)
         tb.addWidget(self._grid_chk)
 
-        self._callouts_chk = QCheckBox("Сноски")
-        self._callouts_chk.setChecked(True)
-        self._callouts_chk.setToolTip("Показать или скрыть выносные сноски ГОСТ на элементах")
-        self._callouts_chk.toggled.connect(self.scene.set_show_callouts)
-        tb.addWidget(self._callouts_chk)
-
         tb.addSeparator()
         tb.addAction(act_catalog)
         tb.addAction("Показать всё", self._fit_view)
@@ -323,10 +317,6 @@ class MainWindow(QMainWindow):
 
     def _on_toggle_hide_all_labels(self, hidden: bool) -> None:
         self._hide_all_labels_btn.setText("Показать сноски" if hidden else "Скрыть надписи")
-        if not hidden:
-            self._callouts_chk.blockSignals(True)
-            self._callouts_chk.setChecked(True)
-            self._callouts_chk.blockSignals(False)
         self.scene.set_hide_all_labels(hidden)
         self._hint_label.setText(
             "Все надписи и сноски временно скрыты (нажмите снова или клавишу H для возврата)."
@@ -555,7 +545,7 @@ class MainWindow(QMainWindow):
     def _confirm_save_if_dirty(self) -> bool:
         """Если есть несохранённые изменения — спросить пользователя. False = отмена действия."""
         self._record_history_point()
-        if not self.is_dirty():
+        if not self.is_dirty() or not self.isVisible():
             return True
         name = self._project_path.name if self._project_path is not None else "Новый проект"
         box = QMessageBox(self)
@@ -593,7 +583,7 @@ class MainWindow(QMainWindow):
     def open_export_dialog(self) -> None:
         if self.project_repo is None:
             return
-        callouts_visible = (not self._hide_all_labels_btn.isChecked()) and self._callouts_chk.isChecked()
+        callouts_visible = not self._hide_all_labels_btn.isChecked()
         dlg = ExportDialog(
             self.project_repo,
             self.catalog_repo,

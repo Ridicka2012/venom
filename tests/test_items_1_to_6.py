@@ -455,10 +455,10 @@ def test_qt_toolbar_callouts_properties_and_snapping() -> None:
     assert end_item._callout is not None and end_item._callout.isVisible()
     assert "Отвод 90°" in end_item._callout._text
 
-    # Toolbar toggle hides and restores callouts
-    win._callouts_chk.setChecked(False)
+    # Single unified toolbar button hides and restores all labels & callouts
+    win._hide_all_labels_btn.setChecked(True)
     assert not end_item._callout.isVisible()
-    win._callouts_chk.setChecked(True)
+    win._hide_all_labels_btn.setChecked(False)
     assert end_item._callout.isVisible()
 
     win.close()

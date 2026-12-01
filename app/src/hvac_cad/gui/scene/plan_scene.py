@@ -253,9 +253,8 @@ class PlanScene(QGraphicsScene):
         """Скрыть абсолютно все надписи и сноски на время проектирования,
         а при повторном нажатии восстановить все сноски ГОСТ и подписи."""
         self.hide_all_labels = bool(hidden)
-        if not self.hide_all_labels:
-            self.show_callouts = True
-            self._refresh_callouts()
+        self.show_callouts = not self.hide_all_labels
+        self._refresh_callouts()
         self.update()
         for v in self.views():
             v.viewport().update()
