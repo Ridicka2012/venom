@@ -304,7 +304,7 @@ def test_item7_room_coverage_statuses_outdoor_exclusion_and_auto_distribute(tmp_
 
 
 @pytest.mark.skipif(not HAS_LIBGL, reason="libGL unavailable in container")
-def test_gui_item7_room_assignment_library_grilles_and_distribute(tmp_path: Path) -> None:
+def test_gui_item7_room_assignment_library_grilles_and_distribute() -> None:
     from hvac_cad.gui.main_window import MainWindow
     from hvac_cad.gui.panels.rooms_dock import RoomsDock
     from PySide6.QtWidgets import QApplication
@@ -312,11 +312,7 @@ def test_gui_item7_room_assignment_library_grilles_and_distribute(tmp_path: Path
     app = QApplication.instance() or QApplication([])
     assert app is not None
 
-    cat_conn = open_connection(tmp_path / "gui_cat.db")
-    init_catalog_schema(cat_conn)
-    seed_catalog_if_empty(cat_conn)
-
-    win = MainWindow(cat_conn)
+    win = MainWindow()
     # 1. Проверяем разделы «Приточные решётки» и «Вытяжные решётки» в библиотеке
     top_titles = [
         win.library_dock._tree.topLevelItem(i).text(0)
