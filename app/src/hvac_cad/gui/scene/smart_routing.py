@@ -6,7 +6,7 @@ from hvac_cad.config import DEFAULT_STEEL_ROUGHNESS_MM
 from hvac_cad.db.catalog_repo import CatalogRepository
 from hvac_cad.domain.arktos_data import elbow_length_mm, reducer_length_mm
 from hvac_cad.domain.catalog_models import FittingCatalogItem
-from hvac_cad.domain.enums import FittingKind, NodeType
+from hvac_cad.domain.enums import DuctShape, FittingKind, NodeType
 from hvac_cad.domain.project_models import DuctSegment, NetworkNode
 from hvac_cad.gui.scene.geometry import calc_segment_length_mm
 
@@ -91,12 +91,18 @@ def plan_smart_extension(
     new_diameter_mm: int,
     existing_end_node: NetworkNode | None = None,
     catalog_repo: CatalogRepository | None = None,
+    prev_duct_shape: DuctShape = DuctShape.ROUND,
+    prev_rect_width_mm: int = 200,
+    prev_rect_height_mm: int = 100,
+    new_duct_shape: DuctShape = DuctShape.ROUND,
+    new_rect_width_mm: int = 200,
+    new_rect_height_mm: int = 100,
 ) -> SmartStepResult:
     """Compute nodes and segments for a smart duct step:
     1. Turn >= 15° at start_node -> promotes start_node to ELBOW and links catalog elbow.
-    2. Diameter change (prev_diameter_mm != new_diameter_mm):
+    2. Section change (round<->rect or diameter/width/height change):
        - Straight continuation -> promotes start_node to REDUCER and links catalog reducer.
-       - Combined turn + diameter change -> keeps ELBOW at start_node and inserts an extra
+       - Combined turn + section change -> keeps ELBOW at start_node and inserts an extra
          REDUCER node after the elbow (distance depends on elbow and reducer catalog lengths).
     """
     new_nodes: list[NetworkNode] = []
@@ -115,12 +121,29 @@ def plan_smart_extension(
             target_xy_mm,
         )
     is_turn = prev_node is not None and turn_angle >= 10.0
-    is_diam_change = prev_diameter_mm is not None and prev_diameter_mm != new_diameter_mm
+    prev_sig = (
+        None
+        if prev_diameter_mm is None
+        else (
+            ("rect", int(prev_rect_width_mm), int(prev_rect_height_mm))
+            if prev_duct_shape == DuctShape.RECT
+            else ("round", int(prev_diameter_mm), int(prev_diameter_mm))
+        )
+    )
+    new_sig = (
+        ("rect", int(new_rect_width_mm), int(new_rect_height_mm))
+        if new_duct_shape == DuctShape.RECT
+        else ("round", int(new_diameter_mm), int(new_diameter_mm))
+    )
+    is_diam_change = prev_sig is not None and prev_sig != new_sig
+    prev_w = int(prev_rect_width_mm) if prev_duct_shape == DuctShape.RECT else int(prev_diameter_mm or new_diameter_mm)
+    new_w = int(new_rect_width_mm) if new_duct_shape == DuctShape.RECT else int(new_diameter_mm)
     # Promote start_node if it was a plain OPEN_END
     if is_turn and start_node.node_type in (NodeType.OPEN_END, NodeType.ELBOW):
         start_node.node_type = NodeType.ELBOW
         elbow_diam = prev_diameter_mm if prev_diameter_mm is not None else new_diameter_mm
-        inserted_elbow = resolve_elbow_fitting(turn_angle, elbow_diam, catalog_repo)
+        if prev_duct_shape == DuctShape.ROUND:
+            inserted_elbow = resolve_elbow_fitting(turn_angle, elbow_diam, catalog_repo)
         if inserted_elbow is not None:
             start_node.fitting_catalog_id = inserted_elbow.id
         start_node.rotation_deg = round(turn_angle, 1)
@@ -130,7 +153,11 @@ def plan_smart_extension(
         end_node = existing_end_node
         if end_node.node_type == NodeType.OPEN_END:
             end_node.node_type = NodeType.JUNCTION
-            tee_items = catalog_repo.list_fittings(FittingKind.TEE, new_diameter_mm) if catalog_repo else []
+            tee_items = (
+                catalog_repo.list_fittings(FittingKind.TEE, new_diameter_mm)
+                if (catalog_repo and new_duct_shape == DuctShape.ROUND)
+                else []
+            )
             if tee_items:
                 end_node.fitting_catalog_id = tee_items[0].id
             updated_nodes.append(end_node)
@@ -142,10 +169,11 @@ def plan_smart_extension(
             y_mm=target_xy_mm[1],
         )
         new_nodes.append(end_node)
-    # Case A: diameter change WITHOUT turn -> start_node becomes REDUCER (if not FAN/JUNCTION)
+    # Case A: section change WITHOUT turn -> start_node becomes REDUCER (if not FAN/JUNCTION)
     if is_diam_change and not is_turn and start_node.node_type in (NodeType.OPEN_END, NodeType.REDUCER):
         start_node.node_type = NodeType.REDUCER
-        inserted_reducer = resolve_reducer_fitting(prev_diameter_mm, new_diameter_mm, catalog_repo)  # type: ignore[arg-type]
+        if prev_duct_shape == DuctShape.ROUND and new_duct_shape == DuctShape.ROUND:
+            inserted_reducer = resolve_reducer_fitting(prev_diameter_mm, new_diameter_mm, catalog_repo)  # type: ignore[arg-type]
         if inserted_reducer is not None:
             start_node.fitting_catalog_id = inserted_reducer.id
         updated_nodes.append(start_node)
@@ -157,6 +185,9 @@ def plan_smart_extension(
                 diameter_mm=new_diameter_mm,
                 length_mm=round(total_len, 1),
                 roughness_mm=DEFAULT_STEEL_ROUGHNESS_MM,
+                duct_shape=new_duct_shape,
+                rect_width_mm=new_rect_width_mm,
+                rect_height_mm=new_rect_height_mm,
             )
         )
         return SmartStepResult(
@@ -167,12 +198,13 @@ def plan_smart_extension(
             inserted_elbow=inserted_elbow,
             inserted_reducer=inserted_reducer,
         )
-    # Case B: BOTH turn AND diameter change (or diameter change after FAN/JUNCTION) -> insert REDUCER node
+    # Case B: BOTH turn AND section change (or section change after FAN/JUNCTION) -> insert REDUCER node
     if is_diam_change and total_len >= 120.0:
         assert prev_diameter_mm is not None
-        inserted_reducer = resolve_reducer_fitting(prev_diameter_mm, new_diameter_mm, catalog_repo)
-        reducer_len, _found = reducer_length_mm(prev_diameter_mm, new_diameter_mm)
-        elbow_trim = elbow_length_mm(turn_angle, prev_diameter_mm) if is_turn else 0.0
+        if prev_duct_shape == DuctShape.ROUND and new_duct_shape == DuctShape.ROUND:
+            inserted_reducer = resolve_reducer_fitting(prev_diameter_mm, new_diameter_mm, catalog_repo)
+        reducer_len, _found = reducer_length_mm(prev_w, new_w) if prev_w != new_w else (150.0, False)
+        elbow_trim = elbow_length_mm(turn_angle, prev_w) if is_turn else 0.0
         offset = reducer_offset_mm(total_len, reducer_len, elbow_trim)
         ux = (target_xy_mm[0] - start_node.x_mm) / total_len
         uy = (target_xy_mm[1] - start_node.y_mm) / total_len
@@ -184,7 +216,7 @@ def plan_smart_extension(
             fitting_catalog_id=inserted_reducer.id if inserted_reducer else None,
         )
         new_nodes.append(red_node)
-        # Two segments: [start -> reducer @ prev_diameter] and [reducer -> end @ new_diameter]
+        # Two segments: [start -> reducer @ prev_section] and [reducer -> end @ new_section]
         new_segments.append(
             DuctSegment(
                 system_id=system_id,
@@ -193,6 +225,9 @@ def plan_smart_extension(
                 diameter_mm=prev_diameter_mm,
                 length_mm=round(offset, 1),
                 roughness_mm=DEFAULT_STEEL_ROUGHNESS_MM,
+                duct_shape=prev_duct_shape,
+                rect_width_mm=prev_rect_width_mm,
+                rect_height_mm=prev_rect_height_mm,
             )
         )
         new_segments.append(
@@ -203,6 +238,9 @@ def plan_smart_extension(
                 diameter_mm=new_diameter_mm,
                 length_mm=round(total_len - offset, 1),
                 roughness_mm=DEFAULT_STEEL_ROUGHNESS_MM,
+                duct_shape=new_duct_shape,
+                rect_width_mm=new_rect_width_mm,
+                rect_height_mm=new_rect_height_mm,
             )
         )
         return SmartStepResult(
@@ -222,6 +260,9 @@ def plan_smart_extension(
             diameter_mm=new_diameter_mm,
             length_mm=round(total_len, 1),
             roughness_mm=DEFAULT_STEEL_ROUGHNESS_MM,
+            duct_shape=new_duct_shape,
+            rect_width_mm=new_rect_width_mm,
+            rect_height_mm=new_rect_height_mm,
         )
     )
     return SmartStepResult(

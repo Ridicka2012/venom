@@ -7,6 +7,11 @@ class SystemType(StrEnum):
 class DuctRenderMode(StrEnum):
     SINGLE_LINE = "single_line"  # Однолинейная схема
     DOUBLE_LINE = "double_line"  # Двухлинейное отображение в масштабе
+
+
+class DuctShape(StrEnum):
+    ROUND = "round"  # Круглый воздуховод (ØD)
+    RECT = "rect"    # Прямоугольный воздуховод (A × B)
 class FittingKind(StrEnum):
     ELBOW_90 = "elbow_90"  # Отвод 90°
     ELBOW_60 = "elbow_60"  # Отвод 60°

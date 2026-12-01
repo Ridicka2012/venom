@@ -19,6 +19,7 @@ from PySide6.QtWidgets import (
 
 from hvac_cad.db.catalog_repo import CatalogRepository
 from hvac_cad.domain.enums import SystemType, TerminalKind
+from hvac_cad.domain.project_models import VentSystem
 from hvac_cad.gui.scene.plan_scene import HVAC_MIME_TYPE
 
 
@@ -41,11 +42,13 @@ class LibraryDock(QDockWidget):
     """Left-side equipment library supporting Drag-and-Drop to PlanScene."""
 
     target_system_changed = Signal(object)  # SystemType
+    active_system_id_changed = Signal(int)  # VentSystem.id
     open_catalog_editor_requested = Signal()
 
     def __init__(self, catalog_repo: CatalogRepository, parent=None) -> None:
         super().__init__("Библиотека элементов", parent)
         self.catalog_repo = catalog_repo
+        self._systems_map: dict[int, VentSystem] = {}
 
         root = QWidget()
         layout = QVBoxLayout(root)
@@ -53,11 +56,9 @@ class LibraryDock(QDockWidget):
         sys_row = QHBoxLayout()
         sys_row.addWidget(QLabel("Система:"))
         self._sys_combo = QComboBox()
-        self._sys_combo.addItem("П1 — Приток (синий)", SystemType.SUPPLY)
-        self._sys_combo.addItem("В1 — Вытяжка (красный)", SystemType.EXHAUST)
-        self._sys_combo.currentIndexChanged.connect(
-            lambda: self.target_system_changed.emit(self._sys_combo.currentData())
-        )
+        self._sys_combo.addItem("П1 — Приток", SystemType.SUPPLY.value)
+        self._sys_combo.addItem("В1 — Вытяжка", SystemType.EXHAUST.value)
+        self._sys_combo.currentIndexChanged.connect(self._on_sys_combo_changed)
         sys_row.addWidget(self._sys_combo, 1)
         layout.addLayout(sys_row)
 
@@ -85,6 +86,44 @@ class LibraryDock(QDockWidget):
 
         self.setWidget(root)
         self.reload()
+
+    def _on_sys_combo_changed(self) -> None:
+        data = self._sys_combo.currentData()
+        if isinstance(data, int) and data in self._systems_map:
+            sys_obj = self._systems_map[data]
+            self.target_system_changed.emit(sys_obj.system_type)
+            self.active_system_id_changed.emit(int(data))
+        elif isinstance(data, str):
+            try:
+                self.target_system_changed.emit(SystemType(data))
+            except ValueError:
+                pass
+
+    def set_systems(self, systems: list[VentSystem], selected_id: int | None = None) -> None:
+        """Обновить выпадающий список всех систем проекта (П1, П2, В1, В2, В3…)."""
+        self._systems_map = {int(s.id): s for s in systems if s.id is not None}
+        cur_id = selected_id if selected_id is not None else self._sys_combo.currentData()
+        self._sys_combo.blockSignals(True)
+        self._sys_combo.clear()
+        for s in systems:
+            if s.id is None:
+                continue
+            kind = "Приток" if s.system_type == SystemType.SUPPLY else "Вытяжка"
+            self._sys_combo.addItem(f"{s.code} — {s.name} ({kind})", int(s.id))
+        if isinstance(cur_id, int):
+            idx = self._sys_combo.findData(int(cur_id))
+            if idx >= 0:
+                self._sys_combo.setCurrentIndex(idx)
+        self._sys_combo.blockSignals(False)
+
+    def select_system_id(self, sys_id: int | None) -> None:
+        if sys_id is None:
+            return
+        self._sys_combo.blockSignals(True)
+        idx = self._sys_combo.findData(int(sys_id))
+        if idx >= 0:
+            self._sys_combo.setCurrentIndex(idx)
+        self._sys_combo.blockSignals(False)
 
     def reload(self) -> None:
         self._tree.clear()

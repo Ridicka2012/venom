@@ -18,20 +18,22 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 from hvac_cad.calc.local_resistance import calc_damper_zeta, calc_elbow_zeta
+from hvac_cad.calc.network_automation import calculate_unit_thermal_balance
 from hvac_cad.config import (
     CATALOG_MANUFACTURER,
     DEFAULT_ELBOW_RADIUS_RATIO,
     STANDARD_ELBOW_ANGLES_DEG,
+    STANDARD_RECT_SIZES_MM,
     STANDARD_ROUND_DIAMETERS_MM,
 )
 from hvac_cad.domain.arktos_data import (
     cross_dimensions_mm,
     elbow_length_mm,
-    reducer_length_mm,
     tee_dimensions_mm,
 )
 from hvac_cad.domain.duct_kinds import is_flexible_segment, roughness_for
 from hvac_cad.domain.enums import (
+    DuctShape,
     HeaterType,
     NodeType,
     ReducerFlatSide,
@@ -733,6 +735,7 @@ class PropertiesDock(QDockWidget):
         self._on_save_segment = None
         self._on_save_node = None
         self._get_rooms = None
+        self._get_meta = None
         self._reducer_mode = False
         self._red_axis: tuple[float, float] = (1.0, 0.0)
         root = QWidget()
@@ -742,10 +745,29 @@ class PropertiesDock(QDockWidget):
         self._layout.addWidget(self._header)
         self._form_widget = QWidget()
         self._form = QFormLayout(self._form_widget)
-        # Duct segment fields
+        # Duct segment fields (round ØD + rectangular A×B)
+        self._shape_combo = QComboBox()
+        self._shape_combo.addItem("Круглое (ØD)", DuctShape.ROUND.value)
+        self._shape_combo.addItem("Прямоугольное (A×B)", DuctShape.RECT.value)
+        self._shape_combo.currentIndexChanged.connect(self._on_duct_shape_ui_changed)
         self._diam_combo = QComboBox()
         for d in STANDARD_ROUND_DIAMETERS_MM:
             self._diam_combo.addItem(f"Ø{d} мм", d)
+        self._rect_preset_combo = QComboBox()
+        for rw, rh in STANDARD_RECT_SIZES_MM:
+            self._rect_preset_combo.addItem(f"{rw}×{rh} мм", f"{rw}x{rh}")
+        self._rect_preset_combo.addItem("Свой размер A×B…", "custom")
+        self._rect_preset_combo.currentIndexChanged.connect(self._on_rect_preset_changed)
+        self._rect_w_spin = QDoubleSpinBox()
+        self._rect_w_spin.setRange(100.0, 3000.0)
+        self._rect_w_spin.setDecimals(0)
+        self._rect_w_spin.setSingleStep(50.0)
+        self._rect_w_spin.setSuffix(" мм")
+        self._rect_h_spin = QDoubleSpinBox()
+        self._rect_h_spin.setRange(50.0, 2000.0)
+        self._rect_h_spin.setDecimals(0)
+        self._rect_h_spin.setSingleStep(50.0)
+        self._rect_h_spin.setSuffix(" мм")
         self._length_label = QLabel("-")
         self._flex_chk = QCheckBox("Гибкий воздуховод")
         self._flex_chk.setToolTip(
@@ -864,9 +886,11 @@ class PropertiesDock(QDockWidget):
         self._heater_type_combo.addItem("Электрический", HeaterType.ELECTRIC)
         self._heater_power_spin = QDoubleSpinBox()
         self._heater_power_spin.setRange(0.0, 5000.0)
-        self._heater_power_spin.setDecimals(1)
-        self._heater_power_spin.setSingleStep(1.0)
+        self._heater_power_spin.setDecimals(2)
+        self._heater_power_spin.setSingleStep(0.5)
         self._heater_power_spin.setSuffix(" кВт")
+        self._btn_calc_heater = QPushButton("Авторасчёт калорифера по tн (кВт)")
+        self._btn_calc_heater.clicked.connect(self._auto_calc_unit_heater_kw)
         self._heater_loss_spin = QDoubleSpinBox()
         self._heater_loss_spin.setRange(0.0, 5000.0)
         self._heater_loss_spin.setDecimals(0)
@@ -876,7 +900,11 @@ class PropertiesDock(QDockWidget):
             "Потеря давления нагревателя. При включённой галочке прибавляется\n"
             "к потере давления установки в приточной системе."
         )
+        self._form.addRow("Форма сечения:", self._shape_combo)
         self._form.addRow("Диаметр:", self._diam_combo)
+        self._form.addRow("Типоразмер A×B:", self._rect_preset_combo)
+        self._form.addRow("Ширина A (в плане):", self._rect_w_spin)
+        self._form.addRow("Высота B:", self._rect_h_spin)
         self._form.addRow("Длина:", self._length_label)
         self._form.addRow("Тип:", self._flex_chk)
         self._form.addRow("Расход участка:", self._seg_flow_spin)
@@ -900,6 +928,7 @@ class PropertiesDock(QDockWidget):
         self._form.addRow("Нагреватель:", self._heater_chk)
         self._form.addRow("Тип нагревателя:", self._heater_type_combo)
         self._form.addRow("Мощность нагревателя:", self._heater_power_spin)
+        self._form.addRow("", self._btn_calc_heater)
         self._form.addRow("Потеря давления нагревателя:", self._heater_loss_spin)
         self._form.addRow(self._sil_info)
         self._form.addRow(self._red_info)
@@ -923,10 +952,61 @@ class PropertiesDock(QDockWidget):
         self._show_row(self._end_elbow_chk, False)
         self._show_row(self._node_room_combo, False)
         self.setWidget(root)
-    def bind_callbacks(self, on_save_segment, on_save_node, get_rooms=None) -> None:
+    def bind_callbacks(self, on_save_segment, on_save_node, get_rooms=None, get_meta=None) -> None:
         self._on_save_segment = on_save_segment
         self._on_save_node = on_save_node
         self._get_rooms = get_rooms
+        self._get_meta = get_meta
+
+    def _on_duct_shape_ui_changed(self) -> None:
+        if not isinstance(self._current_item, DuctGraphicsItem):
+            return
+        is_rect = self._shape_combo.currentData() == DuctShape.RECT.value
+        self._show_row(self._diam_combo, not is_rect)
+        self._show_row(self._flex_chk, not is_rect)
+        self._show_row(self._rect_preset_combo, is_rect)
+        self._show_row(self._rect_w_spin, is_rect)
+        self._show_row(self._rect_h_spin, is_rect)
+
+    def _on_rect_preset_changed(self) -> None:
+        val = str(self._rect_preset_combo.currentData() or "")
+        if "x" in val:
+            w_s, h_s = val.split("x", 1)
+            self._rect_w_spin.setValue(float(w_s))
+            self._rect_h_spin.setValue(float(h_s))
+
+    def _auto_calc_unit_heater_kw(self) -> None:
+        if not isinstance(self._current_item, NodeGraphicsItem):
+            return
+        node = self._current_item.node
+        sc = self._current_item.scene()
+        inc = sc.incident_ducts(node.id) if (sc and hasattr(sc, "incident_ducts")) else []
+        flow = float(self._node_flow_spin.value())
+        if flow <= 0.0 and inc:
+            flow = max((float(it.segment.flow_m3h) for it in inc), default=0.0)
+        meta = self._get_meta() if callable(self._get_meta) else None
+        t_out = float(meta.outdoor_winter_temp_c) if meta is not None else -26.0
+        t_in = float(meta.indoor_temp_c) if meta is not None else 20.0
+        t_sup = float(meta.supply_target_temp_c) if meta is not None else 20.0
+        probe = NetworkNode(
+            system_id=node.system_id,
+            node_type=node.node_type,
+            recovery_eff_pct=float(self._recovery_spin.value()),
+            heater_enabled=True,
+        )
+        th = calculate_unit_thermal_balance(probe, flow, t_out, t_in, t_sup)
+        self._heater_chk.setChecked(True)
+        self._heater_power_spin.setValue(th.required_heater_kw)
+        self._fitting_info.setText(
+            f"Тепловой расчёт (L={flow:.0f} м³/ч, tн={t_out:+.1f}°C → tприт={t_sup:+.1f}°C):\n"
+            + (
+                f"Рекуператор (η={th.recovery_eff_pct:g}%): до {th.t_after_recovery_c:+.1f}°C ({th.recovered_heat_kw:.2f} кВт)\n"
+                if node.node_type == NodeType.ERV
+                else ""
+            )
+            + f"Требуемая мощность калорифера: Qт = {th.required_heater_kw:.2f} кВт"
+        )
+        self._fitting_info.setVisible(True)
 
     def refresh_rooms_choices(self) -> None:
         """Обновить список помещений в выпадающем списке для текущего выбранного узла."""
@@ -956,7 +1036,7 @@ class PropertiesDock(QDockWidget):
         if lbl:
             lbl.setVisible(vis)
     def _on_heater_toggled(self, checked: bool) -> None:
-        for w in (self._heater_type_combo, self._heater_power_spin, self._heater_loss_spin):
+        for w in (self._heater_type_combo, self._heater_power_spin, self._btn_calc_heater, self._heater_loss_spin):
             w.setEnabled(bool(checked))
     def _update_side_row(self) -> None:
         """Выбор стороны прижатия нужен только у одностороннего перехода."""
@@ -1089,12 +1169,23 @@ class PropertiesDock(QDockWidget):
     def _reducer_text(self, item: NodeGraphicsItem) -> str:
         sc = item.scene()
         g = None
+        inc = sc.incident_ducts(item.node.id) if (sc and hasattr(sc, "incident_ducts")) else []
         if sc is not None and hasattr(sc, "reducer_geometry"):
             g = sc.reducer_geometry(item.node)
         if g is None:
             return (
                 "Переход не нарисован: он должен стоять на прямом участке "
-                "между двумя трубами разных диаметров."
+                "между двумя воздуховодами разных сечений."
+            )
+        if len(inc) == 2 and (inc[0].segment.is_rect or inc[1].segment.is_rect):
+            s_ord = sorted((it.segment for it in inc), key=lambda s: (s.area_m2, s.plan_width_mm), reverse=True)
+            kind = "Переход прям./кругл." if s_ord[0].is_rect != s_ord[1].is_rect else "Переход прямоугольный"
+            return (
+                f"Обозначение: ПП-{s_ord[0].section_label}-{s_ord[1].section_label}\n"
+                f"Тип: {kind}\n"
+                f"Изготовитель: {CATALOG_MANUFACTURER}\n"
+                f"Сечения: {s_ord[0].section_label} → {s_ord[1].section_label}\n"
+                f"Длина L = {g.length_mm:.0f} мм"
             )
         lines = [
             f"Обозначение: {reducer_code(g)}",
@@ -1115,7 +1206,7 @@ class PropertiesDock(QDockWidget):
         self._preview_widget.clear()
         if isinstance(item, DuctGraphicsItem):
             seg: DuctSegment = item.segment
-            self._header.setText(f"Участок воздуховода #{seg.id or '-'}")
+            self._header.setText(f"Участок воздуховода #{seg.id or '-'} ({seg.section_label})")
             self._set_duct_fields_visible(True)
             self._set_node_fields_visible(False, show_flow=False)
             self._show_row(self._node_room_combo, False)
@@ -1125,11 +1216,26 @@ class PropertiesDock(QDockWidget):
             self._set_reducer_fields_visible(False)
             self._set_elbow_damper_fields_visible(False, False)
             self._sil_info.setVisible(False)
+            self._shape_combo.blockSignals(True)
+            s_idx = self._shape_combo.findData(seg.duct_shape.value)
+            self._shape_combo.setCurrentIndex(max(0, s_idx))
+            self._shape_combo.blockSignals(False)
             idx = self._diam_combo.findData(seg.diameter_mm)
             if idx >= 0:
                 self._diam_combo.setCurrentIndex(idx)
-            self._length_label.setText(f"{seg.length_mm:.0f} мм ({seg.length_mm / 1000.0:.2f} м)")
-            self._flex_chk.setChecked(is_flexible_segment(seg))
+            self._rect_preset_combo.blockSignals(True)
+            p_idx = self._rect_preset_combo.findData(f"{seg.rect_width_mm}x{seg.rect_height_mm}")
+            if p_idx >= 0:
+                self._rect_preset_combo.setCurrentIndex(p_idx)
+            else:
+                self._rect_preset_combo.setCurrentIndex(self._rect_preset_combo.count() - 1)
+            self._rect_preset_combo.blockSignals(False)
+            self._rect_w_spin.setValue(float(seg.rect_width_mm))
+            self._rect_h_spin.setValue(float(seg.rect_height_mm))
+            self._on_duct_shape_ui_changed()
+            d_eq_note = f", Dг={seg.hydraulic_diameter_mm:.0f} мм" if seg.is_rect else ""
+            self._length_label.setText(f"{seg.length_mm:.0f} мм ({seg.length_mm / 1000.0:.2f} м{d_eq_note})")
+            self._flex_chk.setChecked(is_flexible_segment(seg) and not seg.is_rect)
             self._seg_flow_spin.setValue(seg.flow_m3h)
             self._zeta_extra_spin.setValue(seg.zeta_extra)
             self._form_widget.setVisible(True)
@@ -1383,13 +1489,20 @@ class PropertiesDock(QDockWidget):
             self._sil_info.setVisible(False)
     def _set_duct_fields_visible(self, vis: bool) -> None:
         for w in (
+            self._shape_combo,
             self._diam_combo,
+            self._rect_preset_combo,
+            self._rect_w_spin,
+            self._rect_h_spin,
             self._length_label,
             self._flex_chk,
             self._seg_flow_spin,
             self._zeta_extra_spin,
         ):
             self._show_row(w, vis)
+        if not vis:
+            for w in (self._rect_preset_combo, self._rect_w_spin, self._rect_h_spin):
+                self._show_row(w, False)
     def _set_node_fields_visible(self, vis: bool, show_flow: bool = True) -> None:
         self._show_row(self._node_label_edit, vis)
         self._show_row(self._node_flow_spin, vis and show_flow)
@@ -1408,6 +1521,7 @@ class PropertiesDock(QDockWidget):
         self._show_row(self._heater_chk, is_unit)
         self._show_row(self._heater_type_combo, is_unit)
         self._show_row(self._heater_power_spin, is_unit)
+        self._show_row(self._btn_calc_heater, is_unit)
         self._show_row(self._heater_loss_spin, is_unit)
     # ------------------------------------------------------------------
     # Применение
@@ -1424,38 +1538,54 @@ class PropertiesDock(QDockWidget):
             # новые куски унаследуют эти значения.
             seg.flow_m3h = self._seg_flow_spin.value()
             seg.zeta_extra = self._zeta_extra_spin.value()
-            want_flexible = self._flex_chk.isChecked()
+            want_shape = DuctShape(str(self._shape_combo.currentData() or DuctShape.ROUND.value))
+            want_flexible = self._flex_chk.isChecked() and want_shape == DuctShape.ROUND
             if want_flexible != is_flexible_segment(seg):
                 seg.roughness_mm = roughness_for(want_flexible)
             replaced = False
-            new_d = int(self._diam_combo.currentData())
-            if new_d != seg.diameter_mm:
-                old_d = int(seg.diameter_mm)
-                near_silencer = any(
-                    n.node_type == NodeType.SILENCER for n in (item.start_node, item.end_node)
-                )
-                if near_silencer:
-                    QMessageBox.information(
-                        self,
-                        "Диаметр участка",
-                        "Участок примыкает к глушителю, поэтому его диаметр менять нельзя.\n"
-                        "Удалите глушитель и поставьте нужный по диаметру.",
+            sc = item.scene()
+            old_sig = seg.section_signature
+            if want_shape == DuctShape.RECT:
+                seg.duct_shape = DuctShape.RECT
+                seg.rect_width_mm = int(round(self._rect_w_spin.value()))
+                seg.rect_height_mm = int(round(self._rect_h_spin.value()))
+                seg.diameter_mm = int(round(seg.hydraulic_diameter_mm))
+                if seg.section_signature != old_sig and sc is not None and hasattr(sc, "sync_segment_section_reducers"):
+                    sc.sync_segment_section_reducers(item)
+            else:
+                was_rect = seg.is_rect
+                seg.duct_shape = DuctShape.ROUND
+                new_d = int(self._diam_combo.currentData())
+                if was_rect:
+                    seg.diameter_mm = new_d
+                    if sc is not None and hasattr(sc, "sync_segment_section_reducers"):
+                        sc.sync_segment_section_reducers(item)
+                elif new_d != seg.diameter_mm:
+                    old_d = int(seg.diameter_mm)
+                    near_silencer = any(
+                        n.node_type == NodeType.SILENCER for n in (item.start_node, item.end_node)
                     )
-                    self._revert_diameter_combo(old_d)
-                else:
-                    sc = item.scene()
-                    if sc is not None and hasattr(sc, "change_segment_diameter"):
-                        err, new_item = sc.change_segment_diameter(item, new_d)
-                        if err:
-                            QMessageBox.information(self, "Диаметр участка", err)
-                            self._revert_diameter_combo(old_d)
-                        elif new_item is not None and new_item is not item:
-                            item = new_item
-                            seg = item.segment
-                            self._current_item = item
-                            replaced = True
+                    if near_silencer:
+                        QMessageBox.information(
+                            self,
+                            "Диаметр участка",
+                            "Участок примыкает к глушителю, поэтому его диаметр менять нельзя.\n"
+                            "Удалите глушитель и поставьте нужный по диаметру.",
+                        )
+                        self._revert_diameter_combo(old_d)
                     else:
-                        seg.diameter_mm = new_d
+                        if sc is not None and hasattr(sc, "change_segment_diameter"):
+                            err, new_item = sc.change_segment_diameter(item, new_d)
+                            if err:
+                                QMessageBox.information(self, "Диаметр участка", err)
+                                self._revert_diameter_combo(old_d)
+                            elif new_item is not None and new_item is not item:
+                                item = new_item
+                                seg = item.segment
+                                self._current_item = item
+                                replaced = True
+                        else:
+                            seg.diameter_mm = new_d
             item.update_geometry()
             if self._on_save_segment:
                 self._on_save_segment(seg)

@@ -29,7 +29,10 @@ CREATE TABLE IF NOT EXISTS project_meta (
     sheet_scale_text TEXT NOT NULL DEFAULT '1:100',
     duct_render_mode TEXT NOT NULL DEFAULT 'double_line'
         CHECK (duct_render_mode IN ('single_line', 'double_line')),
-    allow_table_overflow_sheet INTEGER NOT NULL DEFAULT 1 CHECK (allow_table_overflow_sheet IN (0, 1))
+    allow_table_overflow_sheet INTEGER NOT NULL DEFAULT 1 CHECK (allow_table_overflow_sheet IN (0, 1)),
+    outdoor_winter_temp_c REAL NOT NULL DEFAULT -26.0,
+    indoor_temp_c REAL NOT NULL DEFAULT 20.0,
+    supply_target_temp_c REAL NOT NULL DEFAULT 20.0
 );
 CREATE TABLE IF NOT EXISTS underlay_plans (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -42,7 +45,9 @@ CREATE TABLE IF NOT EXISTS underlay_plans (
     calib_p2_x_px REAL NOT NULL DEFAULT 0.0,
     calib_p2_y_px REAL NOT NULL DEFAULT 0.0,
     calib_real_dist_mm REAL NOT NULL DEFAULT 1000.0 CHECK (calib_real_dist_mm > 0),
-    mm_per_px REAL NOT NULL DEFAULT 10.0 CHECK (mm_per_px > 0)
+    mm_per_px REAL NOT NULL DEFAULT 10.0 CHECK (mm_per_px > 0),
+    image_blob BLOB,
+    pdf_page INTEGER NOT NULL DEFAULT 1
 );
 CREATE TABLE IF NOT EXISTS rooms (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -127,6 +132,9 @@ CREATE TABLE IF NOT EXISTS duct_segments (
         CHECK (start_port IS NULL OR start_port IN ('supply', 'exhaust', 'intake', 'discharge')),
     end_port TEXT
         CHECK (end_port IS NULL OR end_port IN ('supply', 'exhaust', 'intake', 'discharge')),
+    duct_shape TEXT NOT NULL DEFAULT 'round' CHECK (duct_shape IN ('round', 'rect')),
+    rect_width_mm INTEGER NOT NULL DEFAULT 0 CHECK (rect_width_mm >= 0),
+    rect_height_mm INTEGER NOT NULL DEFAULT 0 CHECK (rect_height_mm >= 0),
     CHECK (start_node_id != end_node_id)
 );
 CREATE INDEX IF NOT EXISTS idx_duct_segments_system
@@ -162,6 +170,42 @@ def init_project_schema(conn: sqlite3.Connection) -> None:
     if "room_type" not in room_cols:
         conn.execute(
             "ALTER TABLE rooms ADD COLUMN room_type TEXT NOT NULL DEFAULT 'custom'"
+        )
+    meta_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(project_meta)").fetchall()}
+    if "outdoor_winter_temp_c" not in meta_cols:
+        conn.execute(
+            "ALTER TABLE project_meta ADD COLUMN outdoor_winter_temp_c REAL NOT NULL DEFAULT -26.0"
+        )
+    if "indoor_temp_c" not in meta_cols:
+        conn.execute(
+            "ALTER TABLE project_meta ADD COLUMN indoor_temp_c REAL NOT NULL DEFAULT 20.0"
+        )
+    if "supply_target_temp_c" not in meta_cols:
+        conn.execute(
+            "ALTER TABLE project_meta ADD COLUMN supply_target_temp_c REAL NOT NULL DEFAULT 20.0"
+        )
+    underlay_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(underlay_plans)").fetchall()}
+    if "image_blob" not in underlay_cols:
+        conn.execute("ALTER TABLE underlay_plans ADD COLUMN image_blob BLOB")
+    if "pdf_page" not in underlay_cols:
+        conn.execute(
+            "ALTER TABLE underlay_plans ADD COLUMN pdf_page INTEGER NOT NULL DEFAULT 1"
+        )
+    seg_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(duct_segments)").fetchall()}
+    if "duct_shape" not in seg_cols:
+        conn.execute(
+            "ALTER TABLE duct_segments ADD COLUMN duct_shape TEXT NOT NULL DEFAULT 'round' "
+            "CHECK (duct_shape IN ('round', 'rect'))"
+        )
+    if "rect_width_mm" not in seg_cols:
+        conn.execute(
+            "ALTER TABLE duct_segments ADD COLUMN rect_width_mm INTEGER NOT NULL DEFAULT 0 "
+            "CHECK (rect_width_mm >= 0)"
+        )
+    if "rect_height_mm" not in seg_cols:
+        conn.execute(
+            "ALTER TABLE duct_segments ADD COLUMN rect_height_mm INTEGER NOT NULL DEFAULT 0 "
+            "CHECK (rect_height_mm >= 0)"
         )
     cur = conn.execute(
         "SELECT version FROM schema_version WHERE version = ?",

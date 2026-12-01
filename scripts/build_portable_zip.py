@@ -24,6 +24,7 @@ import pathlib
 import struct
 import subprocess
 import sys
+import tempfile
 import zipfile
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -171,6 +172,42 @@ def _write_runtime_entries(
 
     if count == 0:
         raise RuntimeError("В источнике runtime не найдено ни одного файла.")
+
+    # Дополнительно внедряем pypdfium2 (win_amd64) для открытия PDF-подложек на Windows
+    with tempfile.TemporaryDirectory() as tmp_whl_dir:
+        subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "pip",
+                "download",
+                "--no-deps",
+                "--platform",
+                "win_amd64",
+                "--python-version",
+                "312",
+                "--only-binary=:all:",
+                "-d",
+                tmp_whl_dir,
+                "pypdfium2",
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        whls = list(pathlib.Path(tmp_whl_dir).glob("*.whl"))
+        if not whls:
+            raise RuntimeError("Не удалось загрузить win_amd64 wheel для pypdfium2.")
+        for whl_path in whls:
+            with zipfile.ZipFile(whl_path, "r") as zwhl:
+                for winfo in zwhl.infolist():
+                    if winfo.is_dir() or "/__pycache__/" in winfo.filename:
+                        continue
+                    warc = f"HVAC_CAD_MVP/runtime/Lib/site-packages/{winfo.filename}"
+                    out_w = zipfile.ZipInfo(warc, date_time=winfo.date_time)
+                    out_w.compress_type = zipfile.ZIP_DEFLATED
+                    zout.writestr(out_w, zwhl.read(winfo.filename))
+                    count += 1
     return count
 
 

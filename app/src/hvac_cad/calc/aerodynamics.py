@@ -383,11 +383,12 @@ def calculate_network_aerodynamics(
         eff_sys_type = SystemType.SUPPLY if flows_u_to_v else SystemType.EXHAUST
 
         flow_m3h = seg.flow_m3h
-        diameter_m = seg.diameter_mm / 1000.0
+        diameter_m = seg.hydraulic_diameter_mm / 1000.0
+        d_eq_seg = max(50, int(round(seg.area_equivalent_diameter_mm)))
         length_m = effective_segment_length_mm(seg, sys_nodes, silencers_by_id) / 1000.0
         roughness_m = seg.roughness_mm / 1000.0
 
-        area_m2 = math.pi * (diameter_m ** 2) / 4.0
+        area_m2 = seg.area_m2
         velocity_ms = (flow_m3h / 3600.0) / area_m2 if area_m2 > 0 else 0.0
         max_velocity = max(max_velocity, velocity_ms)
 
@@ -404,6 +405,7 @@ def calculate_network_aerodynamics(
         # 1) Tee / Cross loss at parent node u if u is a branching junction (>= 2 outgoing branches)
         if u in parent_seg and len(children_segs[u]) >= 2 and not node_u.is_box:
             grand_u, incoming_seg = parent_seg[u]
+            d_eq_in = max(50, int(round(incoming_seg.area_equivalent_diameter_mm)))
             vec_in = _node_direction_vector(sys_nodes[grand_u], node_u)
             vec_out = _node_direction_vector(node_u, node_v)
             turn_angle = _angle_between_vectors_deg(vec_in, vec_out)
@@ -421,6 +423,11 @@ def calculate_network_aerodynamics(
                     if sib_ang < 30.0:
                         straight_seg = sib_seg
 
+            d_eq_str = (
+                max(50, int(round(straight_seg.area_equivalent_diameter_mm)))
+                if straight_seg is not None
+                else None
+            )
             if node_u.zeta_override is not None:
                 zeta_junc = node_u.zeta_override
             elif len(children_segs[u]) >= 3 or node_u.node_type == NodeType.CROSS:
@@ -430,9 +437,9 @@ def calculate_network_aerodynamics(
                     flow_common_m3h=incoming_seg.flow_m3h,
                     flow_child_m3h=flow_m3h,
                     flow_straight_m3h=straight_seg.flow_m3h if straight_seg is not None else 0.0,
-                    d_common_mm=incoming_seg.diameter_mm,
-                    d_child_mm=seg.diameter_mm,
-                    d_straight_mm=straight_seg.diameter_mm if straight_seg is not None else None,
+                    d_common_mm=d_eq_in,
+                    d_child_mm=d_eq_seg,
+                    d_straight_mm=d_eq_str,
                 )
             else:
                 zeta_junc = calc_tee_zeta(
@@ -440,29 +447,35 @@ def calculate_network_aerodynamics(
                     is_branch=is_branch,
                     flow_common_m3h=incoming_seg.flow_m3h,
                     flow_child_m3h=flow_m3h,
-                    d_common_mm=incoming_seg.diameter_mm,
-                    d_child_mm=seg.diameter_mm,
-                    d_straight_mm=straight_seg.diameter_mm if straight_seg is not None else None,
+                    d_common_mm=d_eq_in,
+                    d_child_mm=d_eq_seg,
+                    d_straight_mm=d_eq_str,
                 )
             zeta_sum += zeta_junc
 
-        # 2) Diameter transition loss at u if incoming segment had different diameter (and not already tee)
+        # 2) Section / shape transition loss at u if incoming segment had different cross-section
         if u in parent_seg and len(children_segs[u]) == 1 and not node_u.is_box:
             _, incoming_seg = parent_seg[u]
-            if incoming_seg.diameter_mm != seg.diameter_mm:
+            if incoming_seg.section_signature != seg.section_signature:
+                d_eq_in = max(50, int(round(incoming_seg.area_equivalent_diameter_mm)))
                 if node_u.zeta_override is not None:
                     zeta_red = node_u.zeta_override
                 else:
                     is_ecc = getattr(node_u, "reducer_type", ReducerType.CENTRAL) == ReducerType.SIDE
-                    if flows_u_to_v:
-                        zeta_red = calc_reducer_zeta(
-                            incoming_seg.diameter_mm, seg.diameter_mm, is_eccentric=is_ecc
+                    shape_change_z = 0.08 if incoming_seg.is_rect != seg.is_rect else 0.0
+                    if d_eq_in == d_eq_seg:
+                        zeta_red = shape_change_z
+                    elif flows_u_to_v:
+                        zeta_red = (
+                            calc_reducer_zeta(d_eq_in, d_eq_seg, is_eccentric=is_ecc)
+                            + shape_change_z
                         )
                     else:
-                        zeta_at_in = calc_reducer_zeta(
-                            seg.diameter_mm, incoming_seg.diameter_mm, is_eccentric=is_ecc
+                        zeta_at_in = calc_reducer_zeta(d_eq_seg, d_eq_in, is_eccentric=is_ecc)
+                        zeta_red = (
+                            zeta_at_in * ((seg.area_m2 / max(incoming_seg.area_m2, 1e-6)) ** 2)
+                            + shape_change_z
                         )
-                        zeta_red = zeta_at_in * ((seg.diameter_mm / incoming_seg.diameter_mm) ** 4)
                 zeta_sum += zeta_red
 
         # 3) Downstream node v local resistance (elbow, terminal, silencer, open end, collector)
@@ -518,17 +531,21 @@ def calculate_network_aerodynamics(
             elif node_v.terminal_catalog_id and node_v.terminal_catalog_id in terminals_by_id:
                 term = terminals_by_id[node_v.terminal_catalog_id]
                 d_term = int(term.connection_diameter_mm)
-                if d_term > 0 and d_term != seg.diameter_mm:
-                    scale_v2 = (seg.diameter_mm / d_term) ** 4
+                if d_term > 0 and (seg.is_rect or d_term != seg.diameter_mm):
+                    area_term = math.pi * ((d_term / 1000.0) ** 2) / 4.0
+                    scale_v2 = (seg.area_m2 / max(area_term, 1e-6)) ** 2
                     if flows_u_to_v:
-                        trans_z = calc_reducer_zeta(seg.diameter_mm, d_term) * scale_v2
+                        trans_z = calc_reducer_zeta(d_eq_seg, d_term) * scale_v2
                     else:
-                        trans_z = calc_reducer_zeta(d_term, seg.diameter_mm)
+                        trans_z = calc_reducer_zeta(d_term, d_eq_seg)
+                    if seg.is_rect:
+                        trans_z += 0.12  # адаптер прям.->кругл. у решётки/диффузора
                     zeta_sum += term.default_zeta * scale_v2 + trans_z
-                    warnings.append(
-                        f"Узел '{node_v.label or v}' ({term.model_name}, Ø{d_term}): "
-                        f"подключён к трубе Ø{seg.diameter_mm} мм без перехода (учтено пересчётом КМС)."
-                    )
+                    if not seg.is_rect and d_term != seg.diameter_mm:
+                        warnings.append(
+                            f"Узел '{node_v.label or v}' ({term.model_name}, Ø{d_term}): "
+                            f"подключён к трубе {seg.section_label} без перехода (учтено пересчётом КМС)."
+                        )
                 else:
                     zeta_sum += term.default_zeta
                 if flow_m3h > term.max_flow_m3h:
@@ -589,7 +606,7 @@ def calculate_network_aerodynamics(
             segment_id=seg.id,  # type: ignore[arg-type]
             start_node_id=u,
             end_node_id=v,
-            diameter_mm=seg.diameter_mm,
+            diameter_mm=int(round(seg.hydraulic_diameter_mm)) if seg.is_rect else seg.diameter_mm,
             length_m=round(length_m, 3),
             flow_m3h=round(flow_m3h, 1),
             velocity_ms=round(velocity_ms, 2),
@@ -601,6 +618,7 @@ def calculate_network_aerodynamics(
             local_zeta_sum=round(zeta_sum, 3),
             local_loss_pa=round(local_loss, 2),
             total_loss_pa=round(total_loss, 2),
+            section_text=seg.section_label,
         )
 
     # Compute series pressure drop of inline fan's outdoor suction/discharge line (if present)

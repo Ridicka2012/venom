@@ -225,20 +225,24 @@ def build_equipment_specification(
     for node in project.nodes:
         if node.node_type != NodeType.REDUCER or node.id is None:
             continue
-        diams = sorted({int(s.diameter_mm) for s, _o in incident.get(node.id, [])})
-        if len(diams) >= 2:
-            reducer_len[node.id] = float(reducer_length_mm(diams[-1], diams[0])[0])
+        inc_segs = [s for s, _o in incident.get(node.id, [])]
+        if len(inc_segs) >= 2 and inc_segs[0].section_signature != inc_segs[1].section_signature:
+            w_vals = sorted({int(round(s.plan_width_mm)) for s in inc_segs})
+            if len(w_vals) >= 2:
+                reducer_len[node.id] = float(reducer_length_mm(w_vals[-1], w_vals[0])[0])
+            else:
+                reducer_len[node.id] = 150.0
 
-    # 4. Round ducts (КВ), nipples (КН) and couplings (КМ)
+    # 4. Ducts in pieces (шт., стандартная длина прямого участка L=3,0 м), nipples (КН) and couplings (КМ)
     piece_mm = float(STANDARD_DUCT_PIECE_LENGTH_MM)
-    duct_len_mm: dict[tuple[bool, int], float] = defaultdict(float)
+    duct_len_mm: dict[tuple[bool, str, int, int], float] = defaultdict(float)
     nipple_counts: dict[int, int] = defaultdict(int)
     coupling_counts: dict[int, int] = defaultdict(int)
     for seg in project.segments:
         a = nodes_by_id.get(seg.start_node_id)
         b = nodes_by_id.get(seg.end_node_id)
-        flexible = is_flexible_segment(seg)
-        diam = int(seg.diameter_mm)
+        flexible = is_flexible_segment(seg) and not seg.is_rect
+        shape_key, s_a, s_b = seg.section_signature
         base = float(effective_segment_length_mm(seg, nodes_by_id, silencers_by_id))
         length = base
         if not flexible and base > 0:
@@ -246,16 +250,17 @@ def build_equipment_specification(
                 if node is not None and node.id in reducer_len:
                     length -= min(reducer_len[node.id] / 2.0, base * 0.9)
         length = max(0.0, length)
-        duct_len_mm[(flexible, diam)] += length
-        if flexible or a is None or b is None:
+        duct_len_mm[(flexible, shape_key, s_a, s_b)] += length
+        if flexible or seg.is_rect or a is None or b is None:
             continue
+        diam = int(seg.diameter_mm)
         if length > 0:
             pieces = int(math.ceil(length / piece_mm - 1e-9))
             if pieces > 1:
                 nipple_counts[diam] += pieces - 1
         if is_fitting_node(a) and is_fitting_node(b):
             coupling_counts[diam] += 1
-    # Простое разделение трубы узлом с двумя трубами одного диаметра — стык, нужен ниппель
+    # Простое разделение круглой трубы узлом с двумя трубами одного диаметра — стык, нужен ниппель
     for node in project.nodes:
         if node.node_type != NodeType.JUNCTION or node.id is None:
             continue
@@ -263,22 +268,33 @@ def build_equipment_specification(
         if len(inc) != 2:
             continue
         (s1, _o1), (s2, _o2) = inc
-        if is_flexible_segment(s1) or is_flexible_segment(s2):
+        if s1.is_rect or s2.is_rect or is_flexible_segment(s1) or is_flexible_segment(s2):
             continue
         if int(s1.diameter_mm) == int(s2.diameter_mm):
             nipple_counts[int(s1.diameter_mm)] += 1
 
-    for flexible, diam in sorted(duct_len_mm):
-        meters = math.ceil((duct_len_mm[(flexible, diam)] / 1000.0) * 2.0) / 2.0
-        if meters <= 0:
+    for flexible, shape_key, s_a, s_b in sorted(duct_len_mm):
+        total_mm = duct_len_mm[(flexible, shape_key, s_a, s_b)]
+        if total_mm <= 0.0:
             continue
+        pieces_qty = max(1, int(math.ceil(total_mm / piece_mm - 1e-9)))
+        route_m = round(total_mm / 1000.0, 1)
+        route_txt = f"{route_m:g}".replace(".", ",")
         if flexible:
-            name = f"Воздуховод гибкий Ø{diam} мм"
-            model = "Гибкий"
+            name = f"Воздуховод гибкий Ø{s_a} мм, L=3,0 м (трасса {route_txt} м)"
+            model = f"Гибкий Ø{s_a}"
             mfg = "-"
+        elif shape_key == "rect":
+            th_txt = _thickness_text(max(s_a, s_b))
+            name = f"Воздуховод прямоугольный {s_a}×{s_b}, L=3,0 м, сталь {th_txt} мм (трасса {route_txt} м)"
+            model = f"ВП-{s_a}×{s_b}-3000"
+            mfg = CATALOG_MANUFACTURER
         else:
-            name = f"Воздуховод круглый КВ-{diam}, сталь {_thickness_text(diam)} мм"
-            model = f"КВ-{diam}"
+            name = (
+                f"Воздуховод круглый КВ-{s_a}, L=3,0 м, сталь {_thickness_text(s_a)} мм "
+                f"(трасса {route_txt} м)"
+            )
+            model = f"КВ-{s_a}-3000"
             mfg = CATALOG_MANUFACTURER
         spec_rows.append(
             SpecRow(
@@ -286,14 +302,13 @@ def build_equipment_specification(
                 name=name,
                 model=model,
                 manufacturer=mfg,
-                unit="м",
-                qty=meters,
+                unit="шт.",
+                qty=float(pieces_qty),
             )
         )
         pos_idx += 1
 
-    # 5. Fittings: elbows (КО), reducers (КП), tees (КТ), crosses (КК), dampers (РВК), caps (КЗ)
-    # ключ: (порядок, d1, d2, название, марка, изготовитель)
+    # 5. Fittings: elbows, reducers, tees, crosses, dampers, caps (round & rectangular)
     root_ids = find_system_root_ids(project.nodes, project.segments)
     fit_counts: dict[tuple[int, int, int, str, str, str], int] = defaultdict(int)
     for node in project.nodes:
@@ -304,29 +319,47 @@ def build_equipment_specification(
         # Автоматический вертикальный отвод 90° (или заглушка) на конце ветки в помещении
         if len(inc) == 1 and node.node_type in (NodeType.OPEN_END, NodeType.TERMINAL):
             if node.id not in root_ids:
-                diam = int(inc[0][0].diameter_mm)
+                lead = inc[0][0]
+                w_sort = int(round(lead.plan_width_mm))
                 if is_auto_end_elbow_90(node, len(inc), root_ids):
-                    key = (
-                        1, 90, diam,
-                        f"Отвод 90° Ø{diam}",
-                        f"КО-У-90-{diam}",
-                        CATALOG_MANUFACTURER,
-                    )
+                    if lead.is_rect:
+                        key = (
+                            1, 90, w_sort,
+                            f"Отвод прямоугольный 90° {lead.section_label}",
+                            f"ОП-90-{lead.section_label}",
+                            CATALOG_MANUFACTURER,
+                        )
+                    else:
+                        key = (
+                            1, 90, int(lead.diameter_mm),
+                            f"Отвод 90° Ø{lead.diameter_mm}",
+                            f"КО-У-90-{lead.diameter_mm}",
+                            CATALOG_MANUFACTURER,
+                        )
                     fit_counts[key] += 1
                 elif node.node_type == NodeType.OPEN_END:
-                    key = (
-                        6, diam, 0,
-                        f"Заглушка круглая Ø{diam}",
-                        f"КЗ-{diam}",
-                        CATALOG_MANUFACTURER,
-                    )
+                    if lead.is_rect:
+                        key = (
+                            6, w_sort, 0,
+                            f"Заглушка прямоугольная {lead.section_label}",
+                            f"ЗП-{lead.section_label}",
+                            CATALOG_MANUFACTURER,
+                        )
+                    else:
+                        key = (
+                            6, int(lead.diameter_mm), 0,
+                            f"Заглушка круглая Ø{lead.diameter_mm}",
+                            f"КЗ-{lead.diameter_mm}",
+                            CATALOG_MANUFACTURER,
+                        )
                     fit_counts[key] += 1
             continue
 
         if node.node_type == NodeType.ELBOW or (
             node.node_type in (NodeType.JUNCTION, NodeType.OPEN_END) and len(inc) == 2
         ):
-            diam = max((int(s.diameter_mm) for s, _o in inc), default=160)
+            lead = max((s for s, _o in inc), key=lambda s: s.area_m2, default=None)
+            diam = int(lead.diameter_mm) if lead is not None else 160
             angle = 90
             has_turn = node.node_type == NodeType.ELBOW
             if len(inc) >= 2:
@@ -348,46 +381,80 @@ def build_equipment_specification(
                     has_turn = has_turn or (turn_deg >= 7.5)
                     angle = _nearest_elbow_angle(turn_deg)
             if has_turn:
-                key = (
-                    1, angle, diam,
-                    f"Отвод {angle}° Ø{diam}",
-                    f"КО-У-{angle}-{diam}",
-                    CATALOG_MANUFACTURER,
-                )
+                if lead is not None and lead.is_rect:
+                    key = (
+                        1, angle, int(lead.rect_width_mm),
+                        f"Отвод прямоугольный {angle}° {lead.section_label}",
+                        f"ОП-{angle}-{lead.section_label}",
+                        CATALOG_MANUFACTURER,
+                    )
+                else:
+                    key = (
+                        1, angle, diam,
+                        f"Отвод {angle}° Ø{diam}",
+                        f"КО-У-{angle}-{diam}",
+                        CATALOG_MANUFACTURER,
+                    )
                 fit_counts[key] += 1
 
         elif node.node_type == NodeType.REDUCER:
-            diams = sorted({int(s.diameter_mm) for s, _o in inc})
-            if len(diams) >= 2:
-                big, small = diams[-1], diams[0]
-                found = bool(reducer_length_mm(big, small)[1])
-                rtype = getattr(node.reducer_type, "value", node.reducer_type)
-                is_side = str(rtype) == "side"
-                code = f"КП-У-{2 if is_side else 1}-{big}-{small}"
-                kind = "односторонний" if is_side else "центральный"
-                name = f"Переход {kind} Ø{big}→Ø{small}" + ("" if found else _NONSTANDARD)
-                key = (2, big, small, name, code, CATALOG_MANUFACTURER)
+            inc_segs = [s for s, _o in inc]
+            uniq_sigs = {s.section_signature for s in inc_segs}
+            if len(inc_segs) >= 2 and len(uniq_sigs) >= 2:
+                ordered = sorted(inc_segs, key=lambda s: (s.area_m2, s.plan_width_mm), reverse=True)
+                big_s, small_s = ordered[0], ordered[-1]
+                if not big_s.is_rect and not small_s.is_rect:
+                    big, small = int(big_s.diameter_mm), int(small_s.diameter_mm)
+                    found = bool(reducer_length_mm(big, small)[1])
+                    rtype = getattr(node.reducer_type, "value", node.reducer_type)
+                    is_side = str(rtype) == "side"
+                    code = f"КП-У-{2 if is_side else 1}-{big}-{small}"
+                    kind = "односторонний" if is_side else "центральный"
+                    name = f"Переход {kind} Ø{big}→Ø{small}" + ("" if found else _NONSTANDARD)
+                    key = (2, big, small, name, code, CATALOG_MANUFACTURER)
+                elif big_s.is_rect != small_s.is_rect:
+                    name = f"Переход прям./кругл. {big_s.section_label}→{small_s.section_label}"
+                    code = f"ПП-{big_s.section_label}-{small_s.section_label}"
+                    key = (
+                        2, int(round(big_s.plan_width_mm)), int(round(small_s.plan_width_mm)),
+                        name, code, CATALOG_MANUFACTURER,
+                    )
+                else:
+                    name = f"Переход прямоугольный {big_s.section_label}→{small_s.section_label}"
+                    code = f"ПП-{big_s.section_label}-{small_s.section_label}"
+                    key = (
+                        2, int(big_s.rect_width_mm), int(small_s.rect_width_mm),
+                        name, code, CATALOG_MANUFACTURER,
+                    )
             else:
-                key = (2, 0, 0, "Переход (диаметры не заданы)", "По сети", CATALOG_MANUFACTURER)
+                key = (2, 0, 0, "Переход (сечения не заданы)", "По сети", CATALOG_MANUFACTURER)
             fit_counts[key] += 1
 
         elif node.node_type == NodeType.DAMPER:
-            diam = max((int(s.diameter_mm) for s, _o in inc), default=160)
-            key = (
-                5,
-                diam,
-                0,
-                f"Дроссель-клапан круглый Ø{diam}",
-                f"РВК-{diam}",
-                CATALOG_MANUFACTURER,
-            )
+            lead = max((s for s, _o in inc), key=lambda s: s.area_m2, default=None)
+            if lead is not None and lead.is_rect:
+                key = (
+                    5, int(lead.rect_width_mm), int(lead.rect_height_mm),
+                    f"Дроссель-клапан прямоугольный {lead.section_label}",
+                    f"ДП-{lead.section_label}",
+                    CATALOG_MANUFACTURER,
+                )
+            else:
+                diam = int(lead.diameter_mm) if lead is not None else 160
+                key = (
+                    5,
+                    diam,
+                    0,
+                    f"Дроссель-клапан круглый Ø{diam}",
+                    f"РВК-{diam}",
+                    CATALOG_MANUFACTURER,
+                )
             fit_counts[key] += 1
 
         elif node.node_type in (NodeType.JUNCTION, NodeType.CROSS) and len(inc) >= 3:
-            # главная пара — самая «прямая» (скалярное произведение ближе к −1)
             vecs = []
             for s, o in inc:
-                vecs.append((_unit_vector(node.x_mm, node.y_mm, o.x_mm, o.y_mm), int(s.diameter_mm)))
+                vecs.append((_unit_vector(node.x_mm, node.y_mm, o.x_mm, o.y_mm), s))
             best_pair = (0, 1)
             best_dot = 2.0
             for i in range(len(vecs)):
@@ -399,18 +466,31 @@ def build_equipment_specification(
                     if d < best_dot:
                         best_dot = d
                         best_pair = (i, j)
-            main_d = max(vecs[best_pair[0]][1], vecs[best_pair[1]][1])
+            main_seg = max((vecs[best_pair[0]][1], vecs[best_pair[1]][1]), key=lambda s: s.area_m2)
             others = [vecs[k][1] for k in range(len(vecs)) if k not in best_pair]
-            branch_d = max(others) if others else main_d
+            branch_seg = max(others, key=lambda s: s.area_m2) if others else main_seg
             is_cross = node.node_type == NodeType.CROSS or len(inc) >= 4
-            if is_cross:
-                found = (main_d, branch_d) in CROSS_DIMENSIONS_MM
-                name = f"Крестовина Ø{main_d}/Ø{branch_d}" + ("" if found else _NONSTANDARD)
-                key = (4, main_d, branch_d, name, f"КК-У-{main_d}-{branch_d}", CATALOG_MANUFACTURER)
+            any_rect = main_seg.is_rect or branch_seg.is_rect
+            if any_rect:
+                if is_cross:
+                    name = f"Крестовина {main_seg.section_label}/{branch_seg.section_label}"
+                    code = f"КрП-{main_seg.section_label}-{branch_seg.section_label}"
+                    key = (4, int(round(main_seg.plan_width_mm)), int(round(branch_seg.plan_width_mm)), name, code, CATALOG_MANUFACTURER)
+                else:
+                    name = f"Тройник {main_seg.section_label}/{branch_seg.section_label}"
+                    code = f"ТП-{main_seg.section_label}-{branch_seg.section_label}"
+                    key = (3, int(round(main_seg.plan_width_mm)), int(round(branch_seg.plan_width_mm)), name, code, CATALOG_MANUFACTURER)
             else:
-                found = bool(tee_dimensions_mm(main_d, branch_d)[2])
-                name = f"Тройник Ø{main_d}/Ø{branch_d}" + ("" if found else _NONSTANDARD)
-                key = (3, main_d, branch_d, name, f"КТ-У-{main_d}-{branch_d}", CATALOG_MANUFACTURER)
+                main_d = int(main_seg.diameter_mm)
+                branch_d = int(branch_seg.diameter_mm)
+                if is_cross:
+                    found = (main_d, branch_d) in CROSS_DIMENSIONS_MM
+                    name = f"Крестовина Ø{main_d}/Ø{branch_d}" + ("" if found else _NONSTANDARD)
+                    key = (4, main_d, branch_d, name, f"КК-У-{main_d}-{branch_d}", CATALOG_MANUFACTURER)
+                else:
+                    found = bool(tee_dimensions_mm(main_d, branch_d)[2])
+                    name = f"Тройник Ø{main_d}/Ø{branch_d}" + ("" if found else _NONSTANDARD)
+                    key = (3, main_d, branch_d, name, f"КТ-У-{main_d}-{branch_d}", CATALOG_MANUFACTURER)
             fit_counts[key] += 1
 
     for key in sorted(fit_counts):

@@ -6,8 +6,13 @@ from pathlib import Path
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 
-from hvac_cad.calc import calculate_network_aerodynamics, calculate_project_room_coverage
+from hvac_cad.calc import (
+    build_systems_schedule,
+    calculate_network_aerodynamics,
+    calculate_project_room_coverage,
+)
 from hvac_cad.db.catalog_repo import CatalogRepository
+from hvac_cad.domain.enums import NodeType
 from hvac_cad.domain.project_models import ProjectData
 from hvac_cad.export.specification import build_equipment_specification
 
@@ -110,7 +115,7 @@ def export_project_to_excel(
     ws3.append(["Аэродинамический расчёт сетей (СП 60.13330.2020)"])
     ws3["A1"].font = Font(name="Calibri", size=12, bold=True)
     headers3 = [
-        "Система", "Участок", "Ø, мм", "L, м", "Расход, м³/ч",
+        "Система", "Участок", "Сечение, мм", "L, м", "Расход, м³/ч",
         "v, м/с", "λ", "R, Па/м", "ΔPтр, Па", "Σζ", "ΔPм, Па", "ΔPполн, Па",
     ]
     ws3.append(headers3)
@@ -142,7 +147,7 @@ def export_project_to_excel(
             ws3.append([
                 sys_obj.code,
                 f"#{seg.segment_id} ({seg.start_node_id}->{seg.end_node_id})",
-                seg.diameter_mm,
+                seg.section_text or f"Ø{seg.diameter_mm}",
                 seg.length_m,
                 seg.flow_m3h,
                 seg.velocity_ms,
@@ -160,8 +165,83 @@ def export_project_to_excel(
     for row in ws3.iter_rows(min_row=3, max_row=ws3.max_row, max_col=len(headers3)):
         for cell in row:
             cell.border = border
+
+    # --- Sheet 4: Характеристика систем (ГОСТ 21.602-2016) & Дроссели ---
+    ws4 = wb.create_sheet("Характеристика систем")
+    ws4.append([
+        f"Характеристика отопительно-вентиляционных систем (ГОСТ 21.602-2016) "
+        f"[tн={project.meta.outdoor_winter_temp_c:+.1f}°C, tприт={project.meta.supply_target_temp_c:+.1f}°C]"
+    ])
+    ws4["A1"].font = Font(name="Calibri", size=12, bold=True)
+    headers4 = [
+        "Обозначение",
+        "Наименование",
+        "Обслуживаемые помещения",
+        "Оборудование (вентилятор / ПВУ)",
+        "Расход L, м³/ч",
+        "Потери ΔP, Па",
+        "Вентилятор Nэл, кВт",
+        "Калорифер",
+        "Мощность калорифера Qт, кВт",
+        "Рекуператор",
+        "Тепло рекуперации Qрек, кВт",
+    ]
+    ws4.append(headers4)
+    for col in range(1, len(headers4) + 1):
+        cell = ws4.cell(row=2, column=col)
+        cell.fill = header_fill
+        cell.font = header_font
+        cell.border = border
+        cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+    for sr in build_systems_schedule(project, catalog_repo=catalog_repo):
+        ws4.append([
+            sr.system_code,
+            sr.system_name,
+            sr.served_rooms,
+            sr.unit_or_fan_name,
+            sr.flow_m3h,
+            sr.pressure_pa,
+            sr.fan_power_kw,
+            sr.heater_info,
+            sr.heater_power_kw,
+            sr.recovery_info,
+            sr.recovered_heat_kw,
+        ])
+    for row in ws4.iter_rows(min_row=3, max_row=ws4.max_row, max_col=len(headers4)):
+        for cell in row:
+            cell.border = border
+
+    dampers = [n for n in project.nodes if n.node_type == NodeType.DAMPER]
+    if dampers:
+        ws4.append([])
+        title_r = ws4.max_row + 1
+        ws4.append(["Ведомость настройки дроссель-клапанов"])
+        ws4.cell(row=title_r, column=1).font = Font(name="Calibri", size=11, bold=True)
+        hdr_d = ["Система", "Маркировка", "Сечение", "Угол лопатки α, °", "Координаты (X; Y), мм"]
+        hdr_row = ws4.max_row + 1
+        ws4.append(hdr_d)
+        for col in range(1, len(hdr_d) + 1):
+            c = ws4.cell(row=hdr_row, column=col)
+            c.fill = header_fill
+            c.font = header_font
+            c.border = border
+        sys_by_id = {s.id: s.code for s in project.systems if s.id is not None}
+        for dn in dampers:
+            inc = [s for s in project.segments if s.start_node_id == dn.id or s.end_node_id == dn.id]
+            sec = inc[0].section_label if inc else "—"
+            r_idx = ws4.max_row + 1
+            ws4.append([
+                sys_by_id.get(dn.system_id, ""),
+                dn.label or f"ДК{dn.id}",
+                sec,
+                round(dn.damper_angle_deg, 1),
+                f"{dn.x_mm:.0f}; {dn.y_mm:.0f}",
+            ])
+            for col in range(1, len(hdr_d) + 1):
+                ws4.cell(row=r_idx, column=col).border = border
+
     # Auto-fit column widths reasonably
-    for ws in (ws1, ws2, ws3):
+    for ws in (ws1, ws2, ws3, ws4):
         for col in ws.columns:
             col_letter = col[0].column_letter
             max_len = max((len(str(cell.value or "")) for cell in col[1:]), default=10)

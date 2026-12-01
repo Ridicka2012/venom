@@ -2,11 +2,13 @@
 
 from hvac_cad.domain.calc_models import (
     BranchAeroResult,
+    DamperBalanceRow,
     FanSelectionCandidate,
     NetworkAeroResult,
     RoomActualAirBalance,
     RoomAirExchangeResult,
     SegmentAeroResult,
+    SystemScheduleRow,
 )
 from hvac_cad.domain.catalog_models import (
     DuctCatalogItem,
@@ -18,6 +20,7 @@ from hvac_cad.domain.catalog_models import (
 from hvac_cad.domain.enums import (
     AirCalcMethod,
     DuctRenderMode,
+    DuctShape,
     FanType,
     FittingKind,
     NodeType,
@@ -39,9 +42,11 @@ from hvac_cad.domain.project_models import (
 __all__ = [
     "AirCalcMethod",
     "BranchAeroResult",
+    "DamperBalanceRow",
     "DuctCatalogItem",
     "DuctRenderMode",
     "DuctSegment",
+    "DuctShape",
     "FanCatalogItem",
     "FanSelectionCandidate",
     "FanType",
@@ -59,6 +64,7 @@ __all__ = [
     "RoomType",
     "SegmentAeroResult",
     "SheetFormat",
+    "SystemScheduleRow",
     "SystemType",
     "TerminalCatalogItem",
     "TerminalKind",

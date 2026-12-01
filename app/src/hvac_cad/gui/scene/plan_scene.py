@@ -6,7 +6,7 @@ from collections import deque
 from dataclasses import dataclass
 from enum import StrEnum
 from PySide6.QtCore import QPointF, Qt, Signal
-from PySide6.QtGui import QColor, QKeyEvent, QPen, QPixmap
+from PySide6.QtGui import QColor, QKeyEvent, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import (
     QGraphicsLineItem,
     QGraphicsPathItem,
@@ -17,7 +17,6 @@ from PySide6.QtWidgets import (
 )
 from hvac_cad.config import (
     DEFAULT_ELBOW_RADIUS_RATIO,
-    DEFAULT_STEEL_ROUGHNESS_MM,
     EXHAUST_COLOR_HEX,
     STANDARD_ROUND_DIAMETERS_MM,
     SUPPLY_COLOR_HEX,
@@ -34,6 +33,7 @@ from hvac_cad.domain.enums import (
     BOX_NODE_TYPES,
     UNIT_NODE_TYPES,
     DuctRenderMode,
+    DuctShape,
     FittingKind,
     NodeType,
     SystemType,
@@ -76,7 +76,12 @@ from hvac_cad.gui.scene.geometry import (
     snap_ortho_angle,
     snap_to_grid,
 )
-from hvac_cad.gui.scene.items import DuctGraphicsItem, NodeGraphicsItem, build_calibration_marker_path
+from hvac_cad.gui.scene.items import (
+    DuctGraphicsItem,
+    NodeGraphicsItem,
+    RulerBadgeItem,
+    build_calibration_marker_path,
+)
 from hvac_cad.gui.scene.reducer_geometry import (
     ReducerGeometry,
     build_reducer_geometry,
@@ -99,6 +104,7 @@ FITTING_END_GAP_MM = 50.0  # зазор между краем тройника/�
 class ToolMode(StrEnum):
     SELECT = "select"
     CALIBRATE = "calibrate"
+    MEASURE = "measure"
     DRAW_SUPPLY = "draw_supply"
     DRAW_EXHAUST = "draw_exhaust"
 @dataclass(slots=True)
@@ -120,14 +126,20 @@ class PlanScene(QGraphicsScene):
         super().__init__(parent)
         self.tool_mode: ToolMode = ToolMode.SELECT
         self.render_mode: DuctRenderMode = DuctRenderMode.DOUBLE_LINE
+        self.active_duct_shape: DuctShape = DuctShape.ROUND
         self.active_diameter_mm: int = 160
+        self.active_rect_width_mm: int = 200
+        self.active_rect_height_mm: int = 100
         self.active_drop_system: SystemType = SystemType.SUPPLY
+        self.active_supply_system_id: int | None = None
+        self.active_exhaust_system_id: int | None = None
         self.snap_grid_enabled: bool = True
         self.grid_step_mm: float = 250.0
         # Оставлено для совместимости с main_window: углы 0/45/90 теперь действуют всегда.
         self.ortho_snap_enabled: bool = True
         self.node_snap_radius_mm: float = 250.0
         self.show_callouts: bool = True
+        self.hide_all_labels: bool = False
         self.has_universal_callouts: bool = True
         self._root_ids_cache: set[int] | None = None
         self.catalog_repo: CatalogRepository | None = None
@@ -155,11 +167,19 @@ class PlanScene(QGraphicsScene):
         # Interactive calibration state
         self._calib_p1_scene: QPointF | None = None
         self._calib_overlay: QGraphicsPathItem | None = None
+        # Interactive ruler (Линейка) state
+        self._measure_p1: QPointF | None = None
+        self._measure_pinned: bool = False
+        self._measure_overlay: QGraphicsPathItem | None = None
+        self._measure_badge: RulerBadgeItem | None = None
         # Interactive smart duct drawing state
         self._draw_start_node: NetworkNode | None = None
         self._draw_start_port: UnitPort | None = None  # патрубок, если трасса начата от установки
         self._draw_prev_node: NetworkNode | None = None
         self._draw_prev_diameter_mm: int | None = None
+        self._draw_prev_duct_shape: DuctShape = DuctShape.ROUND
+        self._draw_prev_rect_width_mm: int = 200
+        self._draw_prev_rect_height_mm: int = 100
         self._preview_line: QGraphicsLineItem | None = None
         # Persistence callbacks injected by MainWindow
         self.on_create_node = None
@@ -218,10 +238,27 @@ class PlanScene(QGraphicsScene):
         n_inc = len(self.incident_ducts(node.id))
         return is_auto_end_elbow_90(node, n_inc, self._current_root_ids())
 
+    def active_section_label(self) -> str:
+        """Текущее выбранное сечение для панели статуса: Ø160 или 200×100."""
+        if self.active_duct_shape == DuctShape.RECT:
+            return f"{self.active_rect_width_mm}×{self.active_rect_height_mm}"
+        return f"Ø{self.active_diameter_mm}"
+
     def set_show_callouts(self, enabled: bool) -> None:
         """Показать или скрыть выносные сноски ГОСТ на всех элементах плана."""
         self.show_callouts = bool(enabled)
         self._refresh_callouts()
+
+    def set_hide_all_labels(self, hidden: bool) -> None:
+        """Скрыть абсолютно все надписи и сноски на время проектирования,
+        а при повторном нажатии восстановить все сноски ГОСТ и подписи."""
+        self.hide_all_labels = bool(hidden)
+        if not self.hide_all_labels:
+            self.show_callouts = True
+            self._refresh_callouts()
+        self.update()
+        for v in self.views():
+            v.viewport().update()
 
     def _refresh_callouts(self) -> None:
         """Пересчитать и развести без пересечений сноски всех элементов плана."""
@@ -412,12 +449,14 @@ class PlanScene(QGraphicsScene):
         if key in self._reducer_cache:
             return self._reducer_cache[key]
         neighbours: list[tuple[tuple[float, float], float]] = []
-        for it in self.incident_ducts(node.id):
+        inc = self.incident_ducts(node.id)
+        for it in inc:
             direction = self._visual_dir(it, node.id)
             if direction is None:
                 continue
-            neighbours.append((direction, float(it.segment.diameter_mm)))
-        geo = build_reducer_geometry(node, neighbours, single_line)
+            neighbours.append((direction, it.segment.plan_width_mm))
+        diff_sig = len(inc) == 2 and inc[0].segment.section_signature != inc[1].segment.section_signature
+        geo = build_reducer_geometry(node, neighbours, single_line, allow_equal_width=diff_sig)
         self._reducer_cache[key] = geo
         return geo
     # ------------------------------------------------------------------ сдвиг трассы за переходом Тип 2
@@ -451,8 +490,8 @@ class PlanScene(QGraphicsScene):
         if len(ducts) != 2:
             return False
         d1, d2 = ducts
-        dia1 = float(d1.segment.diameter_mm)
-        dia2 = float(d2.segment.diameter_mm)
+        dia1 = d1.segment.plan_width_mm
+        dia2 = d2.segment.plan_width_mm
         if abs(dia1 - dia2) < 0.5:
             return False
         if dia1 > dia2:
@@ -787,6 +826,31 @@ class PlanScene(QGraphicsScene):
             self.on_create_node(node)
         self._add_node_item(node, color_hex)
         return node
+    def sync_segment_section_reducers(self, d_item: DuctGraphicsItem) -> None:
+        """Синхронизировать узлы переходов на концах участка при смене формы/размера сечения (ØD ↔ A×B)."""
+        seg = d_item.segment
+        for node in (d_item.start_node, d_item.end_node):
+            if node.id is None:
+                continue
+            inc = self.incident_ducts(node.id)
+            if len(inc) != 2:
+                continue
+            other = inc[0] if inc[1] is d_item else inc[1]
+            diff_sig = other.segment.section_signature != seg.section_signature
+            if diff_sig and node.node_type in (NodeType.OPEN_END, NodeType.JUNCTION):
+                if self._is_straight_joint(node, d_item, other):
+                    node.node_type = NodeType.REDUCER
+                    node.fitting_catalog_id = None
+                    self._save_node(node)
+                    self._rebuild_node_item(node)
+            elif not diff_sig and node.node_type == NodeType.REDUCER:
+                node.node_type = NodeType.JUNCTION
+                node.fitting_catalog_id = None
+                self._save_node(node)
+                self._rebuild_node_item(node)
+        self.bump_topology()
+        self.network_changed.emit()
+
     def change_segment_diameter(
         self,
         d_item: DuctGraphicsItem,
@@ -1004,6 +1068,9 @@ class PlanScene(QGraphicsScene):
             flow_m3h=old.flow_m3h,
             zeta_extra=old.zeta_extra,
             start_port=old.start_port,
+            duct_shape=old.duct_shape,
+            rect_width_mm=old.rect_width_mm,
+            rect_height_mm=old.rect_height_mm,
         )
         seg_b = DuctSegment(
             system_id=old.system_id,
@@ -1015,6 +1082,9 @@ class PlanScene(QGraphicsScene):
             roughness_mm=old.roughness_mm,
             flow_m3h=old.flow_m3h,
             end_port=old.end_port,
+            duct_shape=old.duct_shape,
+            rect_width_mm=old.rect_width_mm,
+            rect_height_mm=old.rect_height_mm,
         )
         for seg, s_n, e_n in ((seg_a, n_start, node), (seg_b, node, n_end)):
             if self.on_create_segment:
@@ -1115,6 +1185,9 @@ class PlanScene(QGraphicsScene):
             diameter_mm=old.diameter_mm,
             length_mm=branch_len,
             roughness_mm=old.roughness_mm,
+            duct_shape=old.duct_shape,
+            rect_width_mm=old.rect_width_mm,
+            rect_height_mm=old.rect_height_mm,
         )
         if self.on_create_segment:
             self.on_create_segment(branch)
@@ -1196,6 +1269,9 @@ class PlanScene(QGraphicsScene):
                 diameter_mm=old.diameter_mm,
                 length_mm=branch_len,
                 roughness_mm=old.roughness_mm,
+                duct_shape=old.duct_shape,
+                rect_width_mm=old.rect_width_mm,
+                rect_height_mm=old.rect_height_mm,
             )
             if self.on_create_segment:
                 self.on_create_segment(branch)
@@ -1551,6 +1627,9 @@ class PlanScene(QGraphicsScene):
             diameter_mm=diam,
             length_mm=stub_len,
             roughness_mm=old.roughness_mm,
+            duct_shape=old.duct_shape,
+            rect_width_mm=old.rect_width_mm,
+            rect_height_mm=old.rect_height_mm,
         )
         if self.on_create_segment:
             self.on_create_segment(stub_seg)
@@ -1822,6 +1901,9 @@ class PlanScene(QGraphicsScene):
             flow_m3h=old_seg.flow_m3h,
             zeta_extra=old_seg.zeta_extra,
             start_port=old_seg.start_port,
+            duct_shape=old_seg.duct_shape,
+            rect_width_mm=old_seg.rect_width_mm,
+            rect_height_mm=old_seg.rect_height_mm,
         )
         seg_b = DuctSegment(
             system_id=old_seg.system_id,
@@ -1833,6 +1915,9 @@ class PlanScene(QGraphicsScene):
             roughness_mm=old_seg.roughness_mm,
             flow_m3h=old_seg.flow_m3h,
             end_port=old_seg.end_port,
+            duct_shape=old_seg.duct_shape,
+            rect_width_mm=old_seg.rect_width_mm,
+            rect_height_mm=old_seg.rect_height_mm,
         )
         for seg, s_n, e_n in ((seg_a, n_start, node), (seg_b, node, n_end)):
             if self.on_create_segment:
@@ -1872,6 +1957,9 @@ class PlanScene(QGraphicsScene):
             zeta_extra=d1.segment.zeta_extra + d2.segment.zeta_extra,
             start_port=self._port_at(d1.segment, n1.id),
             end_port=self._port_at(d2.segment, n2.id),
+            duct_shape=d1.segment.duct_shape,
+            rect_width_mm=d1.segment.rect_width_mm,
+            rect_height_mm=d1.segment.rect_height_mm,
         )
         merged.length_mm = round(max(self._seg_length_mm(merged, n1, n2), 10.0), 1)
         for d in (d1, d2):
@@ -2059,14 +2147,14 @@ class PlanScene(QGraphicsScene):
         raw_pos: QPointF | None = None,
     ) -> bool:
         """Поставить коллектор, вытяжной зонт, ПВУ или приточную установку. True — если поставлено."""
-        sup = self._systems_by_type.get(SystemType.SUPPLY)
-        exh = self._systems_by_type.get(SystemType.EXHAUST)
+        sup = self._active_system_for_type(SystemType.SUPPLY)
+        exh = self._active_system_for_type(SystemType.EXHAUST)
         if category == "collector":
-            owner = self._systems_by_type.get(self.active_drop_system)
+            owner = self._active_system_for_type(self.active_drop_system)
             node_type = NodeType.COLLECTOR
             prefix = "К"
         elif category == "umbrella":
-            owner = exh or self._systems_by_type.get(self.active_drop_system)
+            owner = exh or self._active_system_for_type(self.active_drop_system)
             node_type = NodeType.UMBRELLA
             prefix = "ЗВ"
         elif category == "erv":
@@ -2185,14 +2273,58 @@ class PlanScene(QGraphicsScene):
         for s in systems:
             if s.system_type not in self._systems_by_type:
                 self._systems_by_type[s.system_type] = s
+        if self.active_supply_system_id not in self._systems_by_id:
+            sup0 = self._systems_by_type.get(SystemType.SUPPLY)
+            self.active_supply_system_id = sup0.id if sup0 is not None else None
+        if self.active_exhaust_system_id not in self._systems_by_id:
+            exh0 = self._systems_by_type.get(SystemType.EXHAUST)
+            self.active_exhaust_system_id = exh0.id if exh0 is not None else None
+        # Refresh existing item colors if user changed system color
+        for dit in self._duct_items.values():
+            s_obj = self._systems_by_id.get(dit.segment.system_id)
+            if s_obj is not None:
+                dit.color = QColor(s_obj.color_hex)
+                dit.update()
+        for nit in self._node_items.values():
+            if nit.node.node_type == NodeType.ERV:
+                continue
+            s_obj = self._systems_by_id.get(nit.node.system_id)
+            if s_obj is not None:
+                nit.color = QColor(s_obj.color_hex)
+                nit.refresh_label()
+
+    def set_active_system(self, system_id: int | None) -> VentSystem | None:
+        """Выбрать активную приточную или вытяжную систему (П1, П2, В1, В2, В3…)."""
+        if system_id is None or system_id not in self._systems_by_id:
+            return None
+        sys_obj = self._systems_by_id[system_id]
+        if sys_obj.system_type == SystemType.SUPPLY:
+            self.active_supply_system_id = sys_obj.id
+            self.active_drop_system = SystemType.SUPPLY
+        else:
+            self.active_exhaust_system_id = sys_obj.id
+            self.active_drop_system = SystemType.EXHAUST
+        return sys_obj
+
+    def _active_system_for_type(self, stype: SystemType) -> VentSystem | None:
+        if stype == SystemType.SUPPLY:
+            if self.active_supply_system_id in self._systems_by_id:
+                return self._systems_by_id[self.active_supply_system_id]  # type: ignore[index]
+            return self._systems_by_type.get(SystemType.SUPPLY)
+        if self.active_exhaust_system_id in self._systems_by_id:
+            return self._systems_by_id[self.active_exhaust_system_id]  # type: ignore[index]
+        return self._systems_by_type.get(SystemType.EXHAUST)
+
     def load_underlay(self, plan: UnderlayPlan) -> bool:
         if self._underlay_item is not None:
             self.removeItem(self._underlay_item)
             self._underlay_item = None
         self._underlay_plan = plan
-        if not plan.image_path:
-            return False
-        pixmap = QPixmap(plan.image_path)
+        pixmap = QPixmap()
+        if getattr(plan, "image_blob", None):
+            pixmap.loadFromData(plan.image_blob)
+        if pixmap.isNull() and plan.image_path:
+            pixmap = QPixmap(plan.image_path)
         if pixmap.isNull():
             return False
         plan.image_width_px = pixmap.width()
@@ -2266,31 +2398,104 @@ class PlanScene(QGraphicsScene):
         self.tool_mode = mode
         if mode == ToolMode.CALIBRATE:
             self.status_hint.emit("Калибровка: кликните 1-ю точку на подложке.")
+        elif mode == ToolMode.MEASURE:
+            self.status_hint.emit("Линейка: кликните 1-ю точку для измерения расстояния на плане (ПКМ/Esc — сброс).")
         elif mode == ToolMode.DRAW_SUPPLY:
             self.active_drop_system = SystemType.SUPPLY
-            self.status_hint.emit("Приток (синий): кликните точку, существующую трубу или оборудование. ПКМ/Esc — завершить.")
+            sys_s = self._active_system_for_type(SystemType.SUPPLY)
+            code = sys_s.code if sys_s else "П1"
+            self.status_hint.emit(f"Приток ({code}, {self.active_section_label()}): кликните точку, трубу или оборудование. ПКМ/Esc — завершить.")
         elif mode == ToolMode.DRAW_EXHAUST:
             self.active_drop_system = SystemType.EXHAUST
-            self.status_hint.emit("Вытяжка (красный): кликните точку, существующую трубу или оборудование. ПКМ/Esc — завершить.")
+            sys_e = self._active_system_for_type(SystemType.EXHAUST)
+            code = sys_e.code if sys_e else "В1"
+            self.status_hint.emit(f"Вытяжка ({code}, {self.active_section_label()}): кликните точку, трубу или оборудование. ПКМ/Esc — завершить.")
         else:
             self.status_hint.emit("Выбор: кликните элемент или перетащите оборудование из библиотеки.")
+
+    def _clear_measure_overlay(self) -> None:
+        self._measure_p1 = None
+        self._measure_pinned = False
+        if self._measure_overlay is not None:
+            self.removeItem(self._measure_overlay)
+            self._measure_overlay = None
+        if self._measure_badge is not None:
+            self.removeItem(self._measure_badge)
+            self._measure_badge = None
+
+    def _update_measure_overlay(self, p1: QPointF, p2: QPointF) -> str:
+        """Обновить графику линейки и вернуть текст измерения."""
+        dx = p2.x() - p1.x()
+        dy = p2.y() - p1.y()
+        dist_mm = math.hypot(dx, dy)
+        dist_m = dist_mm / 1000.0
+        angle_deg = abs(math.degrees(math.atan2(-dy, dx)))
+        path = QPainterPath()
+        tick = 90.0
+        for pt in (p1, p2):
+            path.moveTo(pt.x() - tick, pt.y())
+            path.lineTo(pt.x() + tick, pt.y())
+            path.moveTo(pt.x(), pt.y() - tick)
+            path.lineTo(pt.x(), pt.y() + tick)
+            # Архитектурная засечка 45° по ГОСТ
+            path.moveTo(pt.x() - tick * 0.65, pt.y() + tick * 0.65)
+            path.lineTo(pt.x() + tick * 0.65, pt.y() - tick * 0.65)
+        path.moveTo(p1)
+        path.lineTo(p2)
+        if self._measure_overlay is None:
+            self._measure_overlay = QGraphicsPathItem()
+            pen = QPen(QColor("#7B1FA2"))
+            pen.setWidthF(2.2)
+            pen.setStyle(Qt.PenStyle.DashLine)
+            pen.setCosmetic(True)
+            self._measure_overlay.setPen(pen)
+            self._measure_overlay.setZValue(94)
+            self.addItem(self._measure_overlay)
+        self._measure_overlay.setPath(path)
+
+        dist_fmt = f"{dist_mm:,.0f}".replace(",", " ")
+        m_fmt = f"{dist_m:.2f}".replace(".", ",")
+        txt = f"{dist_fmt} мм ({m_fmt} м)  |  ΔX={abs(dx):.0f}, ΔY={abs(dy):.0f} мм, ∠{angle_deg:.0f}°"
+        if self._measure_badge is None:
+            self._measure_badge = RulerBadgeItem()
+            self.addItem(self._measure_badge)
+        self._measure_badge.set_text(txt)
+        self._measure_badge.setPos((p1.x() + p2.x()) * 0.5, (p1.y() + p2.y()) * 0.5)
+        return txt
+
+    def _snap_measure_point(self, pos: QPointF, shift_ortho: bool = False) -> QPointF:
+        """Привязать точку линейки к ближайшему узлу сети (если рядом), при Shift — ортогонально."""
+        near = self._find_nearest_node(pos.x(), pos.y(), None)
+        if near is not None:
+            return QPointF(near.x_mm, near.y_mm)
+        x, y = pos.x(), pos.y()
+        if shift_ortho and self._measure_p1 is not None and not self._measure_pinned:
+            sx, sy = snap_ortho_angle((self._measure_p1.x(), self._measure_p1.y()), (x, y), step_deg=15.0)
+            return QPointF(sx, sy)
+        return QPointF(x, y)
+
     def _cancel_active_operation(self) -> None:
         self._calib_p1_scene = None
         if self._calib_overlay is not None:
             self.removeItem(self._calib_overlay)
             self._calib_overlay = None
+        self._clear_measure_overlay()
         self._draw_start_node = None
         self._draw_start_port = None
         self._draw_prev_node = None
         self._draw_prev_diameter_mm = None
+        self._draw_prev_duct_shape = DuctShape.ROUND
+        self._draw_prev_rect_width_mm = 200
+        self._draw_prev_rect_height_mm = 100
         if self._preview_line is not None:
             self.removeItem(self._preview_line)
             self._preview_line = None
+
     def _active_draw_system(self) -> VentSystem | None:
         if self.tool_mode == ToolMode.DRAW_SUPPLY:
-            return self._systems_by_type.get(SystemType.SUPPLY)
+            return self._active_system_for_type(SystemType.SUPPLY)
         if self.tool_mode == ToolMode.DRAW_EXHAUST:
-            return self._systems_by_type.get(SystemType.EXHAUST)
+            return self._active_system_for_type(SystemType.EXHAUST)
         return None
     def _find_nearest_node(
         self,
@@ -2375,6 +2580,9 @@ class PlanScene(QGraphicsScene):
             length_mm=round(max(len1, 10.0), 1),
             roughness_mm=old_seg.roughness_mm,
             start_port=old_seg.start_port,
+            duct_shape=old_seg.duct_shape,
+            rect_width_mm=old_seg.rect_width_mm,
+            rect_height_mm=old_seg.rect_height_mm,
         )
         seg_b = DuctSegment(
             system_id=sys_obj.id or 0,
@@ -2384,6 +2592,9 @@ class PlanScene(QGraphicsScene):
             length_mm=round(max(len2, 10.0), 1),
             roughness_mm=old_seg.roughness_mm,
             end_port=old_seg.end_port,
+            duct_shape=old_seg.duct_shape,
+            rect_width_mm=old_seg.rect_width_mm,
+            rect_height_mm=old_seg.rect_height_mm,
         )
         for seg, s_n, e_n in ((seg_a, n_start, junction), (seg_b, junction, n_end)):
             if self.on_create_segment:
@@ -2466,13 +2677,22 @@ class PlanScene(QGraphicsScene):
             self._calib_overlay.setPath(build_calibration_marker_path(self._calib_p1_scene, pos))
             event.accept()
             return
+        if self.tool_mode == ToolMode.MEASURE and self._measure_p1 is not None and not self._measure_pinned:
+            shift = bool(event.modifiers() & Qt.KeyboardModifier.ShiftModifier)
+            p2 = self._snap_measure_point(pos, shift_ortho=shift)
+            txt = self._update_measure_overlay(self._measure_p1, p2)
+            self.status_hint.emit(f"Линейка: {txt} (клик — зафиксировать, Shift — угол 15°, ПКМ/Esc — сброс)")
+            event.accept()
+            return
         if self.tool_mode in (ToolMode.DRAW_SUPPLY, ToolMode.DRAW_EXHAUST) and self._draw_start_node is not None:
             sys_obj = self._active_draw_system()
             if sys_obj is not None and sys_obj.id is not None:
                 tgt = self._resolve_target(pos, sys_obj)
                 if self._preview_line is None:
                     self._preview_line = QGraphicsLineItem()
-                    color = SUPPLY_COLOR_HEX if self.tool_mode == ToolMode.DRAW_SUPPLY else EXHAUST_COLOR_HEX
+                    color = sys_obj.color_hex or (
+                        SUPPLY_COLOR_HEX if self.tool_mode == ToolMode.DRAW_SUPPLY else EXHAUST_COLOR_HEX
+                    )
                     pen = QPen(QColor(color))
                     pen.setStyle(Qt.PenStyle.DashLine)
                     pen.setWidthF(2.0)
@@ -2496,7 +2716,7 @@ class PlanScene(QGraphicsScene):
                         if ang >= 10.0:
                             turn_txt = f", поворот {ang:.0f}°"
                     self.status_hint.emit(
-                        f"Длина участка: {length:.0f} мм{turn_txt} (Ø{self.active_diameter_mm})"
+                        f"Длина участка ({sys_obj.code}): {length:.0f} мм{turn_txt} ({self.active_section_label()})"
                     )
         super().mouseMoveEvent(event)
     def mousePressEvent(self, event: QGraphicsSceneMouseEvent) -> None:
@@ -2508,6 +2728,27 @@ class PlanScene(QGraphicsScene):
                 return
         if event.button() == Qt.MouseButton.LeftButton:
             pos = event.scenePos()
+            # Ruler (Линейка) mode
+            if self.tool_mode == ToolMode.MEASURE:
+                shift = bool(event.modifiers() & Qt.KeyboardModifier.ShiftModifier)
+                if self._measure_p1 is None or self._measure_pinned:
+                    self._clear_measure_overlay()
+                    p1 = self._snap_measure_point(pos, shift_ortho=False)
+                    self._measure_p1 = p1
+                    self._measure_pinned = False
+                    self._update_measure_overlay(p1, p1)
+                    self.status_hint.emit(
+                        "Линейка: укажите 2-ю точку (Shift — привязка угла 15°, ПКМ/Esc — сброс)."
+                    )
+                else:
+                    p2 = self._snap_measure_point(pos, shift_ortho=shift)
+                    txt = self._update_measure_overlay(self._measure_p1, p2)
+                    self._measure_pinned = True
+                    self.status_hint.emit(
+                        f"Измерено: {txt} (кликните снова для нового замера, ПКМ/Esc — очистить)"
+                    )
+                event.accept()
+                return
             # Calibration mode
             if self.tool_mode == ToolMode.CALIBRATE:
                 if self._calib_p1_scene is None:
@@ -2565,6 +2806,13 @@ class PlanScene(QGraphicsScene):
                         return
                     if tgt.node is not None:
                         self._draw_start_node = tgt.node
+                        inc0 = self.incident_ducts(tgt.node.id)
+                        if len(inc0) == 1:
+                            s0 = inc0[0].segment
+                            self._draw_prev_diameter_mm = s0.diameter_mm
+                            self._draw_prev_duct_shape = s0.duct_shape
+                            self._draw_prev_rect_width_mm = s0.rect_width_mm
+                            self._draw_prev_rect_height_mm = s0.rect_height_mm
                     else:
                         # Check if user clicked on an existing straight segment -> auto-insert tee!
                         hit = self._find_segment_to_split(pos.x(), pos.y(), sys_obj.id)
@@ -2572,6 +2820,9 @@ class PlanScene(QGraphicsScene):
                             d_item, split_xy = hit
                             self._draw_start_node = self._split_segment_with_tee(d_item, split_xy, sys_obj)
                             self._draw_prev_diameter_mm = d_item.segment.diameter_mm
+                            self._draw_prev_duct_shape = d_item.segment.duct_shape
+                            self._draw_prev_rect_width_mm = d_item.segment.rect_width_mm
+                            self._draw_prev_rect_height_mm = d_item.segment.rect_height_mm
                         else:
                             first_type = (
                                 NodeType.JUNCTION if self._system_has_root(sys_obj.id) else NodeType.FAN
@@ -2605,6 +2856,12 @@ class PlanScene(QGraphicsScene):
                     new_diameter_mm=self.active_diameter_mm,
                     existing_end_node=tgt.node,
                     catalog_repo=self.catalog_repo,
+                    prev_duct_shape=self._draw_prev_duct_shape,
+                    prev_rect_width_mm=self._draw_prev_rect_width_mm,
+                    prev_rect_height_mm=self._draw_prev_rect_height_mm,
+                    new_duct_shape=self.active_duct_shape,
+                    new_rect_width_mm=self.active_rect_width_mm,
+                    new_rect_height_mm=self.active_rect_height_mm,
                 )
                 # Persist new and updated nodes
                 for upd_node in step.updated_nodes:
@@ -2666,6 +2923,9 @@ class PlanScene(QGraphicsScene):
                     self._draw_start_port = None
                     self._draw_start_node = step.end_node
                     self._draw_prev_diameter_mm = self.active_diameter_mm
+                    self._draw_prev_duct_shape = self.active_duct_shape
+                    self._draw_prev_rect_width_mm = self.active_rect_width_mm
+                    self._draw_prev_rect_height_mm = self.active_rect_height_mm
                 if hint_parts:
                     self.status_hint.emit("Умное рисование: " + ", ".join(hint_parts))
                 self.network_changed.emit()
@@ -2735,7 +2995,7 @@ class PlanScene(QGraphicsScene):
             else:
                 event.ignore()
             return
-        sys_obj = self._systems_by_type.get(self.active_drop_system)
+        sys_obj = self._active_system_for_type(self.active_drop_system)
         if sys_obj is None or sys_obj.id is None:
             event.ignore()
             return
@@ -2749,10 +3009,10 @@ class PlanScene(QGraphicsScene):
                 target_sys = self._systems_by_id.get(nearest_any.system_id) or sys_obj
                 nearest = nearest_any
             else:
-                if "приточ" in low_name and SystemType.SUPPLY in self._systems_by_type:
-                    target_sys = self._systems_by_type[SystemType.SUPPLY]
-                elif ("вытяж" in low_name or "амр" in low_name) and SystemType.EXHAUST in self._systems_by_type:
-                    target_sys = self._systems_by_type[SystemType.EXHAUST]
+                if "приточ" in low_name and self._active_system_for_type(SystemType.SUPPLY) is not None:
+                    target_sys = self._active_system_for_type(SystemType.SUPPLY)  # type: ignore[assignment]
+                elif ("вытяж" in low_name or "амр" in low_name) and self._active_system_for_type(SystemType.EXHAUST) is not None:
+                    target_sys = self._active_system_for_type(SystemType.EXHAUST)  # type: ignore[assignment]
                 else:
                     target_sys = sys_obj
                 nearest = self._find_nearest_node(pos.x(), pos.y(), target_sys.id)

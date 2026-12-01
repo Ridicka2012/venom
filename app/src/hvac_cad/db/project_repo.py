@@ -5,6 +5,7 @@ from hvac_cad.db.connection import transaction
 from hvac_cad.domain.enums import (
     AirCalcMethod,
     DuctRenderMode,
+    DuctShape,
     HeaterType,
     NodeType,
     ReducerFlatSide,
@@ -78,6 +79,9 @@ _SEGMENT_COLUMNS: tuple[str, ...] = (
     "zeta_extra",
     "start_port",
     "end_port",
+    "duct_shape",
+    "rect_width_mm",
+    "rect_height_mm",
 )
 _SEGMENT_INSERT_SQL = (
     "INSERT INTO duct_segments ("
@@ -125,18 +129,23 @@ def _node_values(node: NetworkNode) -> tuple:
         1 if node.end_elbow_90 else 0,
     )
 def _segment_values(seg: DuctSegment) -> tuple:
+    is_rect = seg.is_rect
+    eff_diam = int(max(50, round(seg.hydraulic_diameter_mm))) if is_rect else int(seg.diameter_mm)
     return (
         seg.system_id,
         seg.start_node_id,
         seg.end_node_id,
         seg.duct_catalog_id,
-        seg.diameter_mm,
+        eff_diam,
         seg.length_mm,
         seg.roughness_mm,
         seg.flow_m3h,
         seg.zeta_extra,
         _enum_value(seg.start_port),
         _enum_value(seg.end_port),
+        DuctShape.RECT.value if is_rect else DuctShape.ROUND.value,
+        int(seg.rect_width_mm) if is_rect else 0,
+        int(seg.rect_height_mm) if is_rect else 0,
     )
 class ProjectRepository:
     """Repository for reading and writing project entities in *.hvac.sqlite."""
@@ -147,6 +156,7 @@ class ProjectRepository:
         r = self.conn.execute("SELECT * FROM project_meta WHERE id = 1").fetchone()
         if r is None:
             return ProjectMeta()
+        rkeys = r.keys()
         return ProjectMeta(
             id=r["id"],
             project_code=r["project_code"],
@@ -160,6 +170,9 @@ class ProjectRepository:
             sheet_scale_text=r["sheet_scale_text"],
             duct_render_mode=DuctRenderMode(r["duct_render_mode"]),
             allow_table_overflow_sheet=bool(r["allow_table_overflow_sheet"]),
+            outdoor_winter_temp_c=float(r["outdoor_winter_temp_c"]) if "outdoor_winter_temp_c" in rkeys else -26.0,
+            indoor_temp_c=float(r["indoor_temp_c"]) if "indoor_temp_c" in rkeys else 20.0,
+            supply_target_temp_c=float(r["supply_target_temp_c"]) if "supply_target_temp_c" in rkeys else 20.0,
         )
     def save_meta(self, meta: ProjectMeta) -> None:
         with transaction(self.conn):
@@ -168,7 +181,8 @@ class ProjectRepository:
                 UPDATE project_meta
                 SET project_code = ?, project_name = ?, object_address = ?, stage = ?,
                     organization = ?, designer = ?, checker = ?, sheet_format = ?,
-                    sheet_scale_text = ?, duct_render_mode = ?, allow_table_overflow_sheet = ?
+                    sheet_scale_text = ?, duct_render_mode = ?, allow_table_overflow_sheet = ?,
+                    outdoor_winter_temp_c = ?, indoor_temp_c = ?, supply_target_temp_c = ?
                 WHERE id = 1
                 """,
                 (
@@ -183,27 +197,36 @@ class ProjectRepository:
                     meta.sheet_scale_text,
                     meta.duct_render_mode.value,
                     1 if meta.allow_table_overflow_sheet else 0,
+                    float(meta.outdoor_winter_temp_c),
+                    float(meta.indoor_temp_c),
+                    float(meta.supply_target_temp_c),
                 ),
             )
     # --- Underlay plans ---
     def list_underlays(self) -> list[UnderlayPlan]:
         rows = self.conn.execute("SELECT * FROM underlay_plans ORDER BY id").fetchall()
-        return [
-            UnderlayPlan(
-                id=r["id"],
-                name=r["name"],
-                image_path=r["image_path"],
-                image_width_px=r["image_width_px"],
-                image_height_px=r["image_height_px"],
-                calib_p1_x_px=r["calib_p1_x_px"],
-                calib_p1_y_px=r["calib_p1_y_px"],
-                calib_p2_x_px=r["calib_p2_x_px"],
-                calib_p2_y_px=r["calib_p2_y_px"],
-                calib_real_dist_mm=r["calib_real_dist_mm"],
-                mm_per_px=r["mm_per_px"],
+        out: list[UnderlayPlan] = []
+        for r in rows:
+            rkeys = r.keys()
+            raw_blob = r["image_blob"] if "image_blob" in rkeys else None
+            out.append(
+                UnderlayPlan(
+                    id=r["id"],
+                    name=r["name"],
+                    image_path=r["image_path"],
+                    image_width_px=r["image_width_px"],
+                    image_height_px=r["image_height_px"],
+                    calib_p1_x_px=r["calib_p1_x_px"],
+                    calib_p1_y_px=r["calib_p1_y_px"],
+                    calib_p2_x_px=r["calib_p2_x_px"],
+                    calib_p2_y_px=r["calib_p2_y_px"],
+                    calib_real_dist_mm=r["calib_real_dist_mm"],
+                    mm_per_px=r["mm_per_px"],
+                    image_blob=bytes(raw_blob) if raw_blob is not None else None,
+                    pdf_page=int(r["pdf_page"]) if "pdf_page" in rkeys else 1,
+                )
             )
-            for r in rows
-        ]
+        return out
     def save_underlay(self, plan: UnderlayPlan) -> int:
         with transaction(self.conn):
             if plan.id is None:
@@ -212,8 +235,8 @@ class ProjectRepository:
                     INSERT INTO underlay_plans
                         (name, image_path, image_width_px, image_height_px,
                          calib_p1_x_px, calib_p1_y_px, calib_p2_x_px, calib_p2_y_px,
-                         calib_real_dist_mm, mm_per_px)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                         calib_real_dist_mm, mm_per_px, image_blob, pdf_page)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         plan.name,
@@ -226,6 +249,8 @@ class ProjectRepository:
                         plan.calib_p2_y_px,
                         plan.calib_real_dist_mm,
                         plan.mm_per_px,
+                        plan.image_blob,
+                        int(plan.pdf_page),
                     ),
                 )
                 plan.id = int(cur.lastrowid)
@@ -235,7 +260,7 @@ class ProjectRepository:
                     UPDATE underlay_plans
                     SET name = ?, image_path = ?, image_width_px = ?, image_height_px = ?,
                         calib_p1_x_px = ?, calib_p1_y_px = ?, calib_p2_x_px = ?, calib_p2_y_px = ?,
-                        calib_real_dist_mm = ?, mm_per_px = ?
+                        calib_real_dist_mm = ?, mm_per_px = ?, image_blob = ?, pdf_page = ?
                     WHERE id = ?
                     """,
                     (
@@ -249,6 +274,8 @@ class ProjectRepository:
                         plan.calib_p2_y_px,
                         plan.calib_real_dist_mm,
                         plan.mm_per_px,
+                        plan.image_blob,
+                        int(plan.pdf_page),
                         plan.id,
                     ),
                 )
@@ -495,6 +522,14 @@ class ProjectRepository:
     def _row_to_segment(r: sqlite3.Row) -> DuctSegment:
         start_port = r["start_port"]
         end_port = r["end_port"]
+        rkeys = r.keys()
+        raw_shape = r["duct_shape"] if "duct_shape" in rkeys else "round"
+        try:
+            shape = DuctShape(str(raw_shape))
+        except ValueError:
+            shape = DuctShape.ROUND
+        rw = int(r["rect_width_mm"]) if "rect_width_mm" in rkeys else 0
+        rh = int(r["rect_height_mm"]) if "rect_height_mm" in rkeys else 0
         return DuctSegment(
             id=r["id"],
             system_id=r["system_id"],
@@ -508,4 +543,7 @@ class ProjectRepository:
             zeta_extra=r["zeta_extra"],
             start_port=UnitPort(start_port) if start_port else None,
             end_port=UnitPort(end_port) if end_port else None,
+            duct_shape=shape,
+            rect_width_mm=rw,
+            rect_height_mm=rh,
         )

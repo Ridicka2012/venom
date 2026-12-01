@@ -1,4 +1,4 @@
-"""Main desktop application window (library Drag-and-Drop, smart routing, aero calc, undo/redo)."""
+"""Main desktop application window (multi-system, PDF/embedded underlay, ruler, rect ducts, Ctrl+S)."""
 from __future__ import annotations
 
 import sqlite3
@@ -10,6 +10,7 @@ from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QFileDialog,
+    QInputDialog,
     QLabel,
     QMainWindow,
     QMessageBox,
@@ -21,6 +22,7 @@ from hvac_cad.config import (
     EXHAUST_COLOR_HEX,
     ICONS_DIR,
     PROJECT_FILE_EXTENSION,
+    STANDARD_RECT_SIZES_MM,
     STANDARD_ROUND_DIAMETERS_MM,
     SUPPLY_COLOR_HEX,
 )
@@ -33,7 +35,7 @@ from hvac_cad.db import (
     seed_catalog_if_empty,
 )
 from hvac_cad.db.schema_project import ProjectSchemaVersionError
-from hvac_cad.domain.enums import DuctRenderMode, SystemType
+from hvac_cad.domain.enums import DuctRenderMode, DuctShape, SystemType
 from hvac_cad.domain.project_models import (
     DuctSegment,
     NetworkNode,
@@ -41,9 +43,11 @@ from hvac_cad.domain.project_models import (
     UnderlayPlan,
     VentSystem,
 )
+from hvac_cad.export.underlay_io import count_pdf_pages, load_underlay_file
 from hvac_cad.gui.dialogs.calibration_dialog import CalibrationDialog
 from hvac_cad.gui.dialogs.catalog_editor_dialog import CatalogEditorDialog
 from hvac_cad.gui.dialogs.export_dialog import ExportDialog
+from hvac_cad.gui.dialogs.systems_dialog import SystemsDialog
 from hvac_cad.gui.panels.calc_dock import CalcDock
 from hvac_cad.gui.panels.library_dock import LibraryDock
 from hvac_cad.gui.panels.properties_dock import PropertiesDock
@@ -56,30 +60,28 @@ HISTORY_LIMIT = 100
 
 
 def _normalize_db_image(raw: bytes) -> bytes:
-    """Убирает из образа базы служебные счётчики SQLite, которые меняются при любой записи.
-
-    Это нужно, чтобы запись тех же самых данных не считалась новым шагом истории.
-    """
+    """Убирает из образа базы служебные счётчики SQLite, которые меняются при любой записи."""
     if len(raw) < 100:
         return raw
     return raw[:24] + raw[28:92] + raw[96:]
 
 
 class MainWindow(QMainWindow):
-    """Primary HVAC CAD MVP window."""
+    """Primary HVAC CAD window."""
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
-        self.setWindowTitle("HVAC CAD MVP — Проектирование вентиляции")
+        self.setWindowTitle("HVAC CAD — Проектирование вентиляции")
         icon_file = ICONS_DIR / "hvac_cad.png"
         if icon_file.is_file():
             self.setWindowIcon(QIcon(str(icon_file)))
-        self.resize(1480, 900)
+        self.resize(1540, 920)
 
-        # История «Назад / Вперёд»
+        # История «Назад / Вперёд» и отслеживание несохранённых изменений
         self._undo_stack: list[bytes] = []
         self._redo_stack: list[bytes] = []
         self._current_state: bytes | None = None
+        self._saved_state_norm: bytes | None = None
         self._history_pending = False
         self._history_busy = False
 
@@ -119,17 +121,33 @@ class MainWindow(QMainWindow):
 
         self._setup_menus_and_toolbar()
         self._connect_signals()
-        self.new_project()
+        self._init_blank_project()
 
     # ------------------------------------------------------------------ меню и панель
     def _setup_menus_and_toolbar(self) -> None:
         file_menu = self.menuBar().addMenu("&Файл")
         act_new = file_menu.addAction("Новый проект", self.new_project)
+        act_new.setShortcut(QKeySequence("Ctrl+N"))
         act_open = file_menu.addAction("Открыть проект...", self.open_project_dialog)
+        act_open.setShortcut(QKeySequence("Ctrl+O"))
+        self._act_save = file_menu.addAction("Сохранить", self.save_project)
+        self._act_save.setShortcut(QKeySequence("Ctrl+S"))
+        self._act_save.setToolTip("Быстрое сохранение проекта (Ctrl+S)")
         act_save_as = file_menu.addAction("Сохранить проект как...", self.save_project_as_dialog)
+        act_save_as.setShortcut(QKeySequence("Ctrl+Shift+S"))
         file_menu.addSeparator()
-        act_underlay = file_menu.addAction("Загрузить подложку (JPG/PNG)...", self.load_underlay_dialog)
-        act_export = file_menu.addAction("Экспорт (PDF / PNG / Excel / DXF)...", self.open_export_dialog)
+        act_underlay = file_menu.addAction(
+            "Загрузить подложку (PDF / PNG / JPG)...",
+            self.load_underlay_dialog,
+        )
+        act_systems = file_menu.addAction(
+            "Системы вентиляции (П1, П2, В1, В2…) и климат...",
+            self.open_systems_dialog,
+        )
+        act_export = file_menu.addAction(
+            "Экспорт (PDF / PNG / Excel / DXF)...",
+            self.open_export_dialog,
+        )
         file_menu.addSeparator()
         file_menu.addAction("Выход", self.close)
 
@@ -147,6 +165,8 @@ class MainWindow(QMainWindow):
         edit_menu = self.menuBar().addMenu("&Правка")
         edit_menu.addAction(self._act_undo)
         edit_menu.addAction(self._act_redo)
+        edit_menu.addSeparator()
+        edit_menu.addAction(act_systems)
 
         catalog_menu = self.menuBar().addMenu("&Справочники")
         act_catalog = catalog_menu.addAction("Редактор базы оборудования...", self.open_catalog_editor)
@@ -156,15 +176,30 @@ class MainWindow(QMainWindow):
         self.addToolBar(Qt.ToolBarArea.TopToolBarArea, tb)
         tb.addAction(act_new)
         tb.addAction(act_open)
+        tb.addAction(self._act_save)
         tb.addAction(act_save_as)
         tb.addSeparator()
         tb.addAction(self._act_undo)
         tb.addAction(self._act_redo)
         tb.addSeparator()
         tb.addAction(act_underlay)
-        tb.addAction(act_catalog)
         tb.addAction(act_export)
 
+        tb.addSeparator()
+        # Выбор и настройка систем (П1, П2, В1, В2, В3…)
+        tb.addWidget(QLabel(" Система: "))
+        self._active_sys_combo = QComboBox()
+        self._active_sys_combo.setMinimumWidth(145)
+        self._active_sys_combo.setToolTip("Активная система для трассировки и размещения оборудования")
+        self._active_sys_combo.currentIndexChanged.connect(self._on_toolbar_system_selected)
+        tb.addWidget(self._active_sys_combo)
+
+        act_sys_btn = QAction("Системы…", self)
+        act_sys_btn.setToolTip("Добавить/настроить системы П1, П2, В1, В2, В3… и температуры tн/tприт")
+        act_sys_btn.triggered.connect(self.open_systems_dialog)
+        tb.addAction(act_sys_btn)
+
+        tb.addSeparator()
         tool_group = QActionGroup(self)
         tool_group.setExclusive(True)
         self._act_select = QAction("Выбор", self, checkable=True)
@@ -172,30 +207,59 @@ class MainWindow(QMainWindow):
         self._act_select.triggered.connect(lambda: self.scene.set_tool_mode(ToolMode.SELECT))
         self._act_calib = QAction("Калибровка", self, checkable=True)
         self._act_calib.triggered.connect(lambda: self.scene.set_tool_mode(ToolMode.CALIBRATE))
+        self._act_measure = QAction("Линейка", self, checkable=True)
+        self._act_measure.setShortcut(QKeySequence("M"))
+        self._act_measure.setToolTip("Измерить расстояние и ΔX/ΔY между двумя точками на плане (клавиша M)")
+        self._act_measure.triggered.connect(lambda: self.scene.set_tool_mode(ToolMode.MEASURE))
         self._act_supply = QAction("Приток (П1)", self, checkable=True)
         self._act_supply.triggered.connect(lambda: self.scene.set_tool_mode(ToolMode.DRAW_SUPPLY))
         self._act_exhaust = QAction("Вытяжка (В1)", self, checkable=True)
         self._act_exhaust.triggered.connect(lambda: self.scene.set_tool_mode(ToolMode.DRAW_EXHAUST))
-        for act in (self._act_select, self._act_calib, self._act_supply, self._act_exhaust):
+        for act in (self._act_select, self._act_calib, self._act_measure, self._act_supply, self._act_exhaust):
             tool_group.addAction(act)
             tb.addAction(act)
 
         tb.addSeparator()
-        tb.addWidget(QLabel(" Диаметр: "))
+        # Сечение воздуховода (круглое ØD / прямоугольное A×B)
+        tb.addWidget(QLabel(" Сечение: "))
+        self._shape_combo = QComboBox()
+        self._shape_combo.addItem("Кругл. Ø", DuctShape.ROUND.value)
+        self._shape_combo.addItem("Прям. A×B", DuctShape.RECT.value)
+        self._shape_combo.currentIndexChanged.connect(self._on_toolbar_section_changed)
+        tb.addWidget(self._shape_combo)
+
         self._diam_combo = QComboBox()
         for d in STANDARD_ROUND_DIAMETERS_MM:
             self._diam_combo.addItem(f"Ø{d}", d)
         self._diam_combo.setCurrentIndex(STANDARD_ROUND_DIAMETERS_MM.index(160))
-        self._diam_combo.currentIndexChanged.connect(
-            lambda: setattr(self.scene, "active_diameter_mm", int(self._diam_combo.currentData()))
-        )
-        tb.addWidget(self._diam_combo)
+        self._diam_combo.currentIndexChanged.connect(self._on_toolbar_section_changed)
+        self._diam_combo_act = tb.addWidget(self._diam_combo)
+
+        self._rect_combo = QComboBox()
+        for rw, rh in STANDARD_RECT_SIZES_MM:
+            self._rect_combo.addItem(f"{rw}×{rh}", f"{rw}x{rh}")
+        default_rect_idx = self._rect_combo.findData("200x100")
+        if default_rect_idx >= 0:
+            self._rect_combo.setCurrentIndex(default_rect_idx)
+        self._rect_combo.currentIndexChanged.connect(self._on_toolbar_section_changed)
+        self._rect_combo_act = tb.addWidget(self._rect_combo)
+        self._rect_combo_act.setVisible(False)
 
         tb.addSeparator()
         self._render_mode_btn = QAction("2-линейный", self, checkable=True)
         self._render_mode_btn.setChecked(True)
         self._render_mode_btn.toggled.connect(self._toggle_render_mode)
         tb.addAction(self._render_mode_btn)
+
+        # Одна кнопка: убрать ВСЕ надписи и сноски на время проектирования / вернуть все сноски
+        self._hide_all_labels_btn = QAction("Скрыть надписи", self, checkable=True)
+        self._hide_all_labels_btn.setShortcut(QKeySequence("H"))
+        self._hide_all_labels_btn.setToolTip(
+            "Нажмите, чтобы убрать ВСЕ надписи и сноски на время проектирования (клавиша H).\n"
+            "При повторном нажатии восстанавливаются все сноски ГОСТ и подписи."
+        )
+        self._hide_all_labels_btn.toggled.connect(self._on_toggle_hide_all_labels)
+        tb.addAction(self._hide_all_labels_btn)
 
         self._grid_chk = QCheckBox("Сетка")
         self._grid_chk.setChecked(True)
@@ -204,11 +268,12 @@ class MainWindow(QMainWindow):
 
         self._callouts_chk = QCheckBox("Сноски")
         self._callouts_chk.setChecked(True)
-        self._callouts_chk.setToolTip("Показать или скрыть выносные сноски ГОСТ на всех элементах сети")
+        self._callouts_chk.setToolTip("Показать или скрыть выносные сноски ГОСТ на элементах")
         self._callouts_chk.toggled.connect(self.scene.set_show_callouts)
         tb.addWidget(self._callouts_chk)
 
         tb.addSeparator()
+        tb.addAction(act_catalog)
         tb.addAction("Показать всё", self._fit_view)
 
     def _connect_signals(self) -> None:
@@ -230,12 +295,92 @@ class MainWindow(QMainWindow):
         self.library_dock.target_system_changed.connect(
             lambda sys_type: setattr(self.scene, "active_drop_system", sys_type)
         )
+        self.library_dock.active_system_id_changed.connect(self._on_dock_system_selected)
         self.library_dock.open_catalog_editor_requested.connect(self.open_catalog_editor)
         self.calc_dock.network_recalculated.connect(self._on_network_recalculated)
         self.rooms_dock.rooms_changed.connect(self.props_dock.refresh_rooms_choices)
         self.rooms_dock.flows_distributed.connect(self._on_flows_distributed)
         self.scene.network_changed.connect(self.rooms_dock.refresh_network_coverage)
         self.props_dock.item_updated.connect(self.rooms_dock.refresh_network_coverage)
+
+    # ------------------------------------------------------------------ панель сечений, систем и надписей
+    def _on_toolbar_section_changed(self) -> None:
+        is_rect = self._shape_combo.currentData() == DuctShape.RECT.value
+        self._diam_combo_act.setVisible(not is_rect)
+        self._rect_combo_act.setVisible(is_rect)
+        if is_rect:
+            self.scene.active_duct_shape = DuctShape.RECT
+            raw = str(self._rect_combo.currentData() or "200x100")
+            if "x" in raw:
+                w_s, h_s = raw.split("x", 1)
+                self.scene.active_rect_width_mm = int(w_s)
+                self.scene.active_rect_height_mm = int(h_s)
+        else:
+            self.scene.active_duct_shape = DuctShape.ROUND
+            d_val = self._diam_combo.currentData()
+            if d_val is not None:
+                self.scene.active_diameter_mm = int(d_val)
+
+    def _on_toggle_hide_all_labels(self, hidden: bool) -> None:
+        self._hide_all_labels_btn.setText("Показать сноски" if hidden else "Скрыть надписи")
+        if not hidden:
+            self._callouts_chk.blockSignals(True)
+            self._callouts_chk.setChecked(True)
+            self._callouts_chk.blockSignals(False)
+        self.scene.set_hide_all_labels(hidden)
+        self._hint_label.setText(
+            "Все надписи и сноски временно скрыты (нажмите снова или клавишу H для возврата)."
+            if hidden
+            else "Все выносные сноски ГОСТ и надписи восстановлены."
+        )
+
+    def _refresh_toolbar_systems(self, systems: list[VentSystem], select_id: int | None = None) -> None:
+        cur = select_id if select_id is not None else self._active_sys_combo.currentData()
+        self._active_sys_combo.blockSignals(True)
+        self._active_sys_combo.clear()
+        for s in systems:
+            if s.id is None:
+                continue
+            self._active_sys_combo.addItem(f"{s.code} — {s.name}", int(s.id))
+        if cur is not None:
+            idx = self._active_sys_combo.findData(int(cur))
+            if idx >= 0:
+                self._active_sys_combo.setCurrentIndex(idx)
+        self._active_sys_combo.blockSignals(False)
+        self._sync_draw_action_labels()
+
+    def _sync_draw_action_labels(self) -> None:
+        sup = self.scene._active_system_for_type(SystemType.SUPPLY)
+        exh = self.scene._active_system_for_type(SystemType.EXHAUST)
+        self._act_supply.setText(f"Приток ({sup.code if sup else 'П1'})")
+        self._act_exhaust.setText(f"Вытяжка ({exh.code if exh else 'В1'})")
+
+    def _on_toolbar_system_selected(self) -> None:
+        sys_id = self._active_sys_combo.currentData()
+        if sys_id is None:
+            return
+        chosen = self.scene.set_active_system(int(sys_id))
+        self.library_dock.select_system_id(int(sys_id))
+        self.calc_dock.select_system_id(int(sys_id))
+        self._sync_draw_action_labels()
+        if chosen is not None:
+            if self.scene.tool_mode in (ToolMode.DRAW_SUPPLY, ToolMode.DRAW_EXHAUST):
+                if chosen.system_type == SystemType.SUPPLY:
+                    self._act_supply.setChecked(True)
+                    self.scene.set_tool_mode(ToolMode.DRAW_SUPPLY)
+                else:
+                    self._act_exhaust.setChecked(True)
+                    self.scene.set_tool_mode(ToolMode.DRAW_EXHAUST)
+
+    def _on_dock_system_selected(self, sys_id: int) -> None:
+        self._active_sys_combo.blockSignals(True)
+        idx = self._active_sys_combo.findData(int(sys_id))
+        if idx >= 0:
+            self._active_sys_combo.setCurrentIndex(idx)
+        self._active_sys_combo.blockSignals(False)
+        self.scene.set_active_system(int(sys_id))
+        self.calc_dock.select_system_id(int(sys_id))
+        self._sync_draw_action_labels()
 
     # ------------------------------------------------------------------ сохранение в базу (со следом в истории)
     def _persist_node(self, node: NetworkNode) -> None:
@@ -263,7 +408,6 @@ class MainWindow(QMainWindow):
             self.project_repo.save_system(sys_obj)
             self._schedule_history_point()
 
-    # Обёртки для панелей (панели сами пишут в базу, а нам нужно отметить шаг истории)
     def _panel_save_room(self, room: Room) -> None:
         if self.project_repo is not None:
             self.project_repo.save_room(room)
@@ -293,7 +437,7 @@ class MainWindow(QMainWindow):
         )
         self._schedule_history_point()
 
-    # ------------------------------------------------------------------ история «Назад / Вперёд»
+    # ------------------------------------------------------------------ история и отслеживание изменений
     def _state_bytes(self) -> bytes | None:
         """Полный снимок базы проекта (образ SQLite)."""
         if self._project_conn is None:
@@ -303,15 +447,29 @@ class MainWindow(QMainWindow):
         except Exception:
             return None
 
-    def _reset_history(self) -> None:
+    def is_dirty(self) -> bool:
+        """True, если с момента последнего сохранения (или создания чистого проекта) есть изменения."""
+        cur = self._state_bytes()
+        if cur is None or self._saved_state_norm is None:
+            return False
+        return _normalize_db_image(cur) != self._saved_state_norm
+
+    def _update_window_title(self) -> None:
+        name = self._project_path.name if self._project_path is not None else "Новый проект"
+        star = "*" if self.is_dirty() else ""
+        self.setWindowTitle(f"HVAC CAD — {name}{star}")
+
+    def _reset_history(self, mark_clean: bool = True) -> None:
         self._undo_stack.clear()
         self._redo_stack.clear()
         self._history_pending = False
         self._current_state = self._state_bytes()
+        if mark_clean and self._current_state is not None:
+            self._saved_state_norm = _normalize_db_image(self._current_state)
         self._update_history_actions()
+        self._update_window_title()
 
     def _schedule_history_point(self) -> None:
-        """Все изменения, сделанные за одно действие пользователя, склеиваются в один шаг."""
         if self._history_busy or self._history_pending:
             return
         self._history_pending = True
@@ -326,8 +484,10 @@ class MainWindow(QMainWindow):
             return
         if self._current_state is None:
             self._current_state = new_state
+            self._update_window_title()
             return
         if _normalize_db_image(new_state) == _normalize_db_image(self._current_state):
+            self._update_window_title()
             return
         self._undo_stack.append(self._current_state)
         if len(self._undo_stack) > HISTORY_LIMIT:
@@ -335,13 +495,14 @@ class MainWindow(QMainWindow):
         self._redo_stack.clear()
         self._current_state = new_state
         self._update_history_actions()
+        self._update_window_title()
 
     def _update_history_actions(self) -> None:
         self._act_undo.setEnabled(bool(self._undo_stack))
         self._act_redo.setEnabled(bool(self._redo_stack))
 
     def undo(self) -> None:
-        self._record_history_point()  # зафиксировать недописанные изменения
+        self._record_history_point()
         if not self._undo_stack or self._current_state is None:
             return
         target = self._undo_stack.pop()
@@ -349,6 +510,7 @@ class MainWindow(QMainWindow):
         if self._apply_state(target):
             self._hint_label.setText("Отменено последнее действие.")
         self._update_history_actions()
+        self._update_window_title()
 
     def redo(self) -> None:
         self._record_history_point()
@@ -359,20 +521,18 @@ class MainWindow(QMainWindow):
         if self._apply_state(target):
             self._hint_label.setText("Действие возвращено.")
         self._update_history_actions()
+        self._update_window_title()
 
     def _apply_state(self, image: bytes) -> bool:
-        """Восстановить базу проекта из снимка в то же соединение и перерисовать окно."""
         if self._project_conn is None or self.project_repo is None:
             return False
         self._history_busy = True
         try:
-            # Прекратить рисование и убрать выделение: на сцене всё будет пересоздано
             self._act_select.setChecked(True)
             self.scene.set_tool_mode(ToolMode.SELECT)
             self.scene.clearSelection()
             self.props_dock.set_selected_item(None)
 
-            # Реквизиты листа и режим отображения откату не подлежат
             meta = self.project_repo.get_meta()
             tmp = sqlite3.connect(":memory:")
             try:
@@ -392,25 +552,58 @@ class MainWindow(QMainWindow):
         finally:
             self._history_busy = False
 
+    def _confirm_save_if_dirty(self) -> bool:
+        """Если есть несохранённые изменения — спросить пользователя. False = отмена действия."""
+        self._record_history_point()
+        if not self.is_dirty():
+            return True
+        name = self._project_path.name if self._project_path is not None else "Новый проект"
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setWindowTitle("Несохранённые изменения")
+        box.setText(f"В проекте «{name}» есть несохранённые изменения.")
+        box.setInformativeText("Сохранить проект перед продолжением?")
+        btn_save = box.addButton("Сохранить", QMessageBox.ButtonRole.AcceptRole)
+        btn_discard = box.addButton("Не сохранять", QMessageBox.ButtonRole.DestructiveRole)
+        box.addButton("Отмена", QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(btn_save)
+        box.exec()
+        clicked = box.clickedButton()
+        if clicked == btn_save:
+            return self.save_project()
+        if clicked == btn_discard:
+            return True
+        return False
+
     # ------------------------------------------------------------------ диалоги
     def open_catalog_editor(self) -> None:
         dlg = CatalogEditorDialog(self.catalog_repo, self)
         dlg.exec()
         self.library_dock.reload()
 
+    def open_systems_dialog(self) -> None:
+        if self.project_repo is None:
+            return
+        dlg = SystemsDialog(self.project_repo, self)
+        if dlg.exec() == SystemsDialog.DialogCode.Accepted:
+            self._reload_everything(fit=False)
+            self._schedule_history_point()
+            self._hint_label.setText("Список систем вентиляции и расчётные температуры обновлены.")
+
     def open_export_dialog(self) -> None:
         if self.project_repo is None:
             return
+        callouts_visible = (not self._hide_all_labels_btn.isChecked()) and self._callouts_chk.isChecked()
         dlg = ExportDialog(
             self.project_repo,
             self.catalog_repo,
             self,
-            show_callouts=self._callouts_chk.isChecked(),
+            show_callouts=callouts_visible,
         )
         dlg.exec()
 
-    # ------------------------------------------------------------------ проекты
-    def new_project(self) -> None:
+    # ------------------------------------------------------------------ проекты (Ctrl+S, Новый, Открыть)
+    def _init_blank_project(self) -> None:
         if self._project_conn is not None:
             self._project_conn.close()
         self._project_path = None
@@ -436,10 +629,16 @@ class MainWindow(QMainWindow):
         self._act_select.setChecked(True)
         self.scene.set_tool_mode(ToolMode.SELECT)
         self._load_current_project_into_ui()
-        self._reset_history()
-        self.setWindowTitle("HVAC CAD MVP — Новый проект*")
+        self._reset_history(mark_clean=True)
+
+    def new_project(self) -> None:
+        if not self._confirm_save_if_dirty():
+            return
+        self._init_blank_project()
 
     def open_project_dialog(self) -> None:
+        if not self._confirm_save_if_dirty():
+            return
         path_str, _ = QFileDialog.getOpenFileName(
             self,
             "Открыть проект вентиляции",
@@ -448,84 +647,113 @@ class MainWindow(QMainWindow):
         )
         if not path_str:
             return
+        self.open_project_path(Path(path_str))
 
-        path = Path(path_str)
-        new_conn: sqlite3.Connection | None = None
+    def open_project_path(self, path: Path) -> bool:
+        disk_conn: sqlite3.Connection | None = None
+        mem_conn: sqlite3.Connection | None = None
         try:
-            # Сначала полностью проверяем новый файл. Текущий проект пока не закрываем.
-            new_conn = open_connection(path)
-            init_project_schema(new_conn)
-            new_repo = ProjectRepository(new_conn)
+            disk_conn = open_connection(path)
+            init_project_schema(disk_conn)
+            _ = ProjectRepository(disk_conn)
+            mem_conn = open_connection(":memory:")
+            disk_conn.backup(mem_conn)
+            disk_conn.close()
+            disk_conn = None
+            new_repo = ProjectRepository(mem_conn)
         except ProjectSchemaVersionError as exc:
-            if new_conn is not None:
-                new_conn.close()
+            if disk_conn is not None:
+                disk_conn.close()
+            if mem_conn is not None:
+                mem_conn.close()
             found = getattr(exc, "found_version", "неизвестна")
             expected = getattr(exc, "expected_version", "неизвестна")
             QMessageBox.warning(
                 self,
                 "Несовместимая версия проекта",
                 f"Не удалось открыть файл:\n{path.name}\n\n"
-                f"Версия схемы файла: {found}.\n"
-                f"Требуется версия: {expected}.\n\n"
-                "Проект был создан в другой версии программы. "
-                "Для работы с новыми элементами создайте новый проект "
-                "и сохраните его заново.\n\n"
+                f"Версия схемы файла: {found} (требуется <= {expected}).\n"
                 "Текущий проект оставлен открытым без изменений.",
             )
-            return
+            return False
         except Exception as exc:
-            if new_conn is not None:
-                new_conn.close()
+            if disk_conn is not None:
+                disk_conn.close()
+            if mem_conn is not None:
+                mem_conn.close()
             QMessageBox.warning(
                 self,
                 "Ошибка открытия проекта",
                 f"Не удалось открыть файл:\n{path}\n\n{exc}\n\n"
                 "Текущий проект оставлен открытым без изменений.",
             )
-            return
+            return False
 
-        # Новый файл проверен успешно — только теперь переключаемся на него.
         if self._project_conn is not None:
             self._project_conn.close()
         self._project_path = path
-        self._project_conn = new_conn
+        self._project_conn = mem_conn
         self.project_repo = new_repo
         self._act_select.setChecked(True)
         self.scene.set_tool_mode(ToolMode.SELECT)
         self._load_current_project_into_ui()
-        self._reset_history()
-        self.setWindowTitle(f"HVAC CAD MVP — {self._project_path.name}")
+        self._reset_history(mark_clean=True)
+        self._hint_label.setText(f"Открыт проект: {path}")
+        return True
 
-    def save_project_as_dialog(self) -> None:
+    def _write_project_to_disk(self, target: Path) -> bool:
         if self._project_conn is None:
-            return
+            return False
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            disk_conn = open_connection(target)
+            try:
+                self._project_conn.backup(disk_conn)
+            finally:
+                disk_conn.close()
+            self._project_path = target
+            cur = self._state_bytes()
+            if cur is not None:
+                self._current_state = cur
+                self._saved_state_norm = _normalize_db_image(cur)
+            self._update_window_title()
+            self._hint_label.setText(f"Проект сохранён: {target}")
+            return True
+        except Exception as exc:
+            QMessageBox.warning(self, "Ошибка сохранения", f"Не удалось сохранить файл:\n{target}\n\n{exc}")
+            return False
+
+    def save_project(self) -> bool:
+        """Быстрое сохранение по Ctrl+S в текущий файл (или запрос имени, если проект новый)."""
+        if self._project_conn is None:
+            return False
         self._record_history_point()
+        if self._project_path is None:
+            return self.save_project_as_dialog()
+        return self._write_project_to_disk(self._project_path)
+
+    def save_project_as_dialog(self) -> bool:
+        if self._project_conn is None:
+            return False
+        self._record_history_point()
+        default_name = (
+            str(self._project_path)
+            if self._project_path is not None
+            else f"project{PROJECT_FILE_EXTENSION}"
+        )
         path_str, _ = QFileDialog.getSaveFileName(
             self,
             "Сохранить проект как",
-            f"project{PROJECT_FILE_EXTENSION}",
+            default_name,
             f"Проекты вентиляции (*{PROJECT_FILE_EXTENSION})",
         )
         if not path_str:
-            return
+            return False
         if not path_str.endswith(PROJECT_FILE_EXTENSION):
             path_str += PROJECT_FILE_EXTENSION
-        target = Path(path_str)
-        target_conn = open_connection(target)
-        self._project_conn.backup(target_conn)
-        self._project_conn.close()
-        self._project_conn = target_conn
-        self._project_path = target
-        self.project_repo = ProjectRepository(self._project_conn)
-        self._bind_panels_to_repo()
-
-        # История сохраняется, но «текущее состояние» берём из новой базы
-        self._current_state = self._state_bytes()
-        self.setWindowTitle(f"HVAC CAD MVP — {target.name}")
-        self._hint_label.setText(f"Проект сохранён: {target}")
+        return self._write_project_to_disk(Path(path_str))
 
     def _bind_panels_to_repo(self) -> None:
-        """Привязывает панели к текущему project_repo (нужно после каждой смены проекта)."""
         if self.project_repo is None:
             return
         self.rooms_dock.bind_callbacks(
@@ -538,6 +766,7 @@ class MainWindow(QMainWindow):
             self._panel_save_segment,
             self._panel_save_node,
             get_rooms=self.project_repo.list_rooms,
+            get_meta=self.project_repo.get_meta,
         )
         self.calc_dock.set_project_repo(self.project_repo)
 
@@ -545,11 +774,12 @@ class MainWindow(QMainWindow):
         self._reload_everything(fit=True)
 
     def _reload_everything(self, fit: bool) -> None:
-        """Полностью перерисовать окно по данным из базы проекта."""
         if self.project_repo is None:
             return
         data = self.project_repo.load_project()
         self.scene.set_systems(data.systems)
+        self._refresh_toolbar_systems(data.systems)
+        self.library_dock.set_systems(data.systems, selected_id=self._active_sys_combo.currentData())
         self.scene.set_render_mode(data.meta.duct_render_mode)
         self._render_mode_btn.blockSignals(True)
         self._render_mode_btn.setChecked(data.meta.duct_render_mode == DuctRenderMode.DOUBLE_LINE)
@@ -574,31 +804,68 @@ class MainWindow(QMainWindow):
         self.props_dock.set_selected_item(None)
         data = self.project_repo.load_project()
         self.scene.set_systems(data.systems)
+        self._refresh_toolbar_systems(data.systems)
+        self.library_dock.set_systems(data.systems, selected_id=self._active_sys_combo.currentData())
         self.scene.load_network(data.nodes, data.segments)
 
-    # ------------------------------------------------------------------ подложка
+    # ------------------------------------------------------------------ подложка (PDF + PNG/JPG с внедрением в файл)
     def load_underlay_dialog(self) -> None:
         if self.project_repo is None:
             return
         path_str, _ = QFileDialog.getOpenFileName(
             self,
-            "Выбрать план-подложку",
+            "Выбрать архитектурную подложку (PDF или изображение)",
             "",
-            "Изображения (*.png *.jpg *.jpeg *.bmp)",
+            "Планы этажей (*.pdf *.png *.jpg *.jpeg *.bmp *.webp);;PDF (*.pdf);;Изображения (*.png *.jpg *.jpeg *.bmp)",
         )
         if not path_str:
             return
+        p = Path(path_str)
+        page_idx = 0
+        if p.suffix.lower() == ".pdf":
+            try:
+                total_pages = count_pdf_pages(p)
+            except Exception as exc:
+                QMessageBox.warning(self, "Ошибка PDF", f"Не удалось прочитать PDF-файл:\n{exc}")
+                return
+            if total_pages > 1:
+                chosen_page, ok = QInputDialog.getInt(
+                    self,
+                    "Выбор листа PDF",
+                    f"В документе «{p.name}» листов: {total_pages}.\nУкажите номер листа плана (1–{total_pages}):",
+                    1,
+                    1,
+                    total_pages,
+                    1,
+                )
+                if not ok:
+                    return
+                page_idx = chosen_page - 1
+
+        try:
+            png_bytes, w_px, h_px = load_underlay_file(p, page_index=page_idx)
+        except Exception as exc:
+            QMessageBox.warning(self, "Ошибка подложки", f"Не удалось обработать файл подложки:\n{exc}")
+            return
+
         underlays = self.project_repo.list_underlays()
         plan = underlays[0] if underlays else UnderlayPlan()
-        plan.image_path = path_str
+        plan.name = f"{p.stem}" + (f" (лист {page_idx + 1})" if p.suffix.lower() == ".pdf" else "")
+        plan.image_path = str(p)
+        plan.image_blob = png_bytes
+        plan.pdf_page = page_idx + 1
+        plan.image_width_px = w_px
+        plan.image_height_px = h_px
         if not self.scene.load_underlay(plan):
-            QMessageBox.warning(self, "Ошибка", "Не удалось загрузить изображение подложки.")
+            QMessageBox.warning(self, "Ошибка", "Не удалось отобразить подложку на сцене.")
             return
         self.project_repo.save_underlay(plan)
         self._schedule_history_point()
         self._scale_label.setText(f"Масштаб: {plan.mm_per_px:.4f} мм/px")
         self._fit_view()
-        self._hint_label.setText("Подложка загружена. Выполните калибровку масштаба.")
+        self._hint_label.setText(
+            f"Подложка «{plan.name}» ({w_px}×{h_px} px) внедрена в проект. Выполните калибровку масштаба."
+        )
 
     def _handle_calibration_picked(
         self,
@@ -647,6 +914,7 @@ class MainWindow(QMainWindow):
             meta = self.project_repo.get_meta()
             meta.duct_render_mode = mode
             self.project_repo.save_meta(meta)
+            self._schedule_history_point()
 
     def _toggle_grid(self, visible: bool) -> None:
         self.view.show_grid = visible
@@ -670,6 +938,9 @@ class MainWindow(QMainWindow):
             )
 
     def closeEvent(self, event) -> None:
+        if not self._confirm_save_if_dirty():
+            event.ignore()
+            return
         if self._project_conn is not None:
             self._project_conn.close()
         if self._catalog_conn is not None:

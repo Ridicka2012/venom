@@ -65,6 +65,44 @@ class SegmentAeroResult:
     local_zeta_sum: float
     local_loss_pa: float
     total_loss_pa: float
+    section_text: str = ""
+
+
+@dataclass(slots=True)
+class DamperBalanceRow:
+    """Calculated balancing angle for a branch throttle damper (РВК / ДП)."""
+
+    branch_id: int
+    terminal_label: str
+    damper_node_id: int | None
+    damper_label: str
+    section_text: str
+    flow_m3h: float
+    target_drop_pa: float
+    angle_deg: float
+    damper_zeta: float
+    branch_loss_after_pa: float
+    imbalance_after_pct: float
+    auto_inserted: bool = False
+
+
+@dataclass(slots=True)
+class SystemScheduleRow:
+    """GOST 21.602-2016 table row: 'Характеристика отопительно-вентиляционных систем'."""
+
+    system_code: str
+    system_name: str
+    system_type_label: str
+    served_rooms: str
+    unit_or_fan_name: str
+    flow_m3h: float
+    pressure_pa: float
+    fan_power_kw: float
+    recovery_info: str
+    recovered_heat_kw: float
+    heater_info: str
+    heater_power_kw: float
+    heater_loss_pa: float
 
 
 @dataclass(slots=True)

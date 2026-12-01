@@ -39,7 +39,6 @@ from hvac_cad.gui.scene.geometry import (
     elbow_bend_geometry,
     is_angle_multiple,
     snap_continuation_point,
-    snap_ortho_angle,
 )
 from hvac_cad.gui.scene.smart_routing import plan_smart_extension, resolve_elbow_fitting
 

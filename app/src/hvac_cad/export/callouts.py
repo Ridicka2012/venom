@@ -26,9 +26,8 @@ from hvac_cad.domain.enums import (
     TerminalKind,
 )
 from hvac_cad.domain.project_models import DuctSegment, NetworkNode, ProjectData
-from hvac_cad.export.silencers import SilencerGeometry, build_silencer_geometry
-from hvac_cad.gui.scene.box_geometry import box_rect, box_size, segment_end_points
-from hvac_cad.gui.scene.geometry import damper_half_length_mm
+from hvac_cad.export.silencers import SilencerGeometry
+from hvac_cad.gui.scene.box_geometry import box_rect, segment_end_points
 
 Point = tuple[float, float]
 
@@ -217,14 +216,16 @@ def build_callout_specs(
 
         # 3. Дроссель-клапан
         if node.node_type == NodeType.DAMPER:
-            diam = max((s.diameter_mm for s, _, _ in inc), default=160)
+            lead_seg = max(inc, key=lambda x: x[0].area_m2)[0] if inc else None
+            diam = lead_seg.plan_width_mm if lead_seg is not None else 160.0
+            sec_lbl = lead_seg.section_label if lead_seg is not None else "Ø160"
             ux, uy = inc[0][2] if inc else (1.0, 0.0)
             nx, ny = -uy, ux
             if ny * default_up < 0:
                 nx, ny = -nx, -ny
             hw = max(diam / 2.0 + 35.0, 70.0)
             anchor = (node.x_mm + nx * hw * 0.85, node.y_mm + ny * hw * 0.85)
-            text = f"Дроссель Ø{diam}"
+            text = f"Дроссель {sec_lbl}"
             if node.damper_angle_deg > 0:
                 text += f" ({node.damper_angle_deg:.0f}°)"
             specs.append(CalloutSpec(node.id, node.system_id, anchor, (0.7, default_up), text))
@@ -282,18 +283,21 @@ def build_callout_specs(
             specs.append(CalloutSpec(node.id, node.system_id, (node.x_mm, node.y_mm), pdir, text))
             continue
 
-        # 6. Переход между диаметрами
+        # 6. Переход между сечениями (круглыми или прямоугольными)
         if node.node_type == NodeType.REDUCER and n_inc == 2:
-            d1 = inc[0][0].diameter_mm
-            d2 = inc[1][0].diameter_mm
-            if d1 != d2:
-                big_d, small_d = max(d1, d2), min(d1, d2)
+            s0, s1 = inc[0][0], inc[1][0]
+            if s0.section_signature != s1.section_signature:
+                if s0.area_m2 >= s1.area_m2:
+                    big_s, small_s = s0, s1
+                else:
+                    big_s, small_s = s1, s0
+                big_w = max(big_s.plan_width_mm, small_s.plan_width_mm)
                 ux, uy = inc[0][2]
                 nx, ny = -uy, ux
                 if ny * default_up < 0:
                     nx, ny = -nx, -ny
-                anchor = (node.x_mm + nx * (big_d * 0.35), node.y_mm + ny * (big_d * 0.35))
-                text = f"Переход Ø{big_d}/Ø{small_d}"
+                anchor = (node.x_mm + nx * (big_w * 0.35), node.y_mm + ny * (big_w * 0.35))
+                text = f"Переход {big_s.section_label}/{small_s.section_label}"
                 specs.append(CalloutSpec(node.id, node.system_id, anchor, (0.7, default_up), text))
             continue
 
@@ -302,19 +306,21 @@ def build_callout_specs(
             if n_inc >= 3:
                 pair = _pick_collinear_pair(inc)
                 if pair is not None:
-                    d_main = max(inc[pair[0]][0].diameter_mm, inc[pair[1]][0].diameter_mm)
-                    branch_diams = sorted(
-                        {inc[k][0].diameter_mm for k in range(n_inc) if k not in pair},
+                    main_seg = max((inc[pair[0]][0], inc[pair[1]][0]), key=lambda s: s.area_m2)
+                    branch_segs = sorted(
+                        (inc[k][0] for k in range(n_inc) if k not in pair),
+                        key=lambda s: s.area_m2,
                         reverse=True,
                     )
                 else:
-                    all_d = sorted((s.diameter_mm for s, _, _ in inc), reverse=True)
-                    d_main = all_d[0]
-                    branch_diams = [all_d[-1]]
-                if not branch_diams:
-                    branch_diams = [d_main]
-                b_txt = f"Ø{branch_diams[0]}" if len(branch_diams) == 1 else f"Ø{branch_diams[0]}·{branch_diams[-1]}"
-                text = f"Крестовина Ø{d_main}/{b_txt}"
+                    all_s = sorted((s for s, _, _ in inc), key=lambda s: s.area_m2, reverse=True)
+                    main_seg = all_s[0]
+                    branch_segs = [all_s[-1]]
+                if not branch_segs:
+                    branch_segs = [main_seg]
+                b_labels = list(dict.fromkeys(s.section_label for s in branch_segs))
+                b_txt = b_labels[0] if len(b_labels) == 1 else f"{b_labels[0]}·{b_labels[-1]}"
+                text = f"Крестовина {main_seg.section_label}/{b_txt}"
                 specs.append(CalloutSpec(node.id, node.system_id, (node.x_mm, node.y_mm), (0.7, default_up), text))
             continue
 
@@ -322,20 +328,22 @@ def build_callout_specs(
         if n_inc == 3:
             pair = _pick_collinear_pair(inc)
             if pair is not None:
-                d_main = max(inc[pair[0]][0].diameter_mm, inc[pair[1]][0].diameter_mm)
+                main_seg = max((inc[pair[0]][0], inc[pair[1]][0]), key=lambda s: s.area_m2)
                 b_idx = (set(range(3)) - {pair[0], pair[1]}).pop()
-                d_branch = inc[b_idx][0].diameter_mm
+                branch_seg = inc[b_idx][0]
                 b_dir = inc[b_idx][2]
-                # Выводим ножку в сторону, противоположную боковому ответвлению
                 opp = (-b_dir[0], -b_dir[1])
-                anchor = (node.x_mm + opp[0] * (d_main * 0.4), node.y_mm + opp[1] * (d_main * 0.4))
+                anchor = (
+                    node.x_mm + opp[0] * (main_seg.plan_width_mm * 0.4),
+                    node.y_mm + opp[1] * (main_seg.plan_width_mm * 0.4),
+                )
                 pdir = (opp[0] if abs(opp[0]) > 0.25 else 0.7, opp[1] if abs(opp[1]) > 0.25 else default_up)
             else:
-                diams = sorted((s.diameter_mm for s, _, _ in inc), reverse=True)
-                d_main, d_branch = diams[0], diams[-1]
+                all_s = sorted((s for s, _, _ in inc), key=lambda s: s.area_m2, reverse=True)
+                main_seg, branch_seg = all_s[0], all_s[-1]
                 anchor = (node.x_mm, node.y_mm)
                 pdir = (0.7, default_up)
-            text = f"Тройник Ø{d_main}/Ø{d_branch}"
+            text = f"Тройник {main_seg.section_label}/{branch_seg.section_label}"
             specs.append(CalloutSpec(node.id, node.system_id, anchor, pdir, text))
             continue
 
@@ -347,8 +355,8 @@ def build_callout_specs(
             turn_deg = 180.0 - math.degrees(math.acos(dot))
             if turn_deg >= 7.5:
                 ang = _nearest_elbow_angle(turn_deg)
-                diam = max(inc[0][0].diameter_mm, inc[1][0].diameter_mm)
-                # Внешняя биссектриса угла поворота указывает наружу от дуги отвода
+                lead_seg = max((inc[0][0], inc[1][0]), key=lambda s: s.area_m2)
+                diam = lead_seg.plan_width_mm
                 bx = -(u1[0] + u2[0])
                 by = -(u1[1] + u2[1])
                 bl = math.hypot(bx, by)
@@ -358,7 +366,7 @@ def build_callout_specs(
                     bx, by = -u1[1], u1[0]
                 anchor = (node.x_mm + bx * (diam * 0.35), node.y_mm + by * (diam * 0.35))
                 pdir = (bx if abs(bx) > 0.25 else 0.7, by if abs(by) > 0.25 else default_up)
-                text = f"Отвод {ang}° Ø{diam}"
+                text = f"Отвод {ang}° {lead_seg.section_label}"
                 specs.append(CalloutSpec(node.id, node.system_id, anchor, pdir, text))
             continue
 
@@ -366,13 +374,13 @@ def build_callout_specs(
         if n_inc == 1 and node.node_type == NodeType.OPEN_END:
             if node.id in root_ids:
                 continue
-            diam = inc[0][0].diameter_mm
-            in_u = inc[0][2]  # вектор от конца обратно вдоль трубы
+            lead_seg = inc[0][0]
+            in_u = inc[0][2]
             out_u = (-in_u[0], -in_u[1])
             if is_auto_end_elbow_90(node, n_inc, root_ids):
-                text = f"Отвод 90° Ø{diam}"
+                text = f"Отвод 90° {lead_seg.section_label}"
             else:
-                text = f"Заглушка Ø{diam}"
+                text = f"Заглушка {lead_seg.section_label}"
             if node.flow_m3h > 0:
                 text += f" ({node.flow_m3h:.0f} м³/ч)"
             pdir = (out_u[0] if abs(out_u[0]) > 0.25 else 0.7, out_u[1] if abs(out_u[1]) > 0.25 else -0.7)

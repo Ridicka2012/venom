@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import math
 from dataclasses import dataclass
 from pathlib import Path
@@ -11,6 +12,8 @@ from reportlab.lib import colors
 from reportlab.lib.units import mm
 from reportlab.lib.utils import ImageReader
 from reportlab.pdfgen.canvas import Canvas
+
+from hvac_cad.calc.network_automation import build_systems_schedule
 
 from hvac_cad.config import EXHAUST_COLOR_HEX, SUPPLY_COLOR_HEX
 from hvac_cad.gui.scene.geometry import damper_half_length_mm
@@ -43,17 +46,14 @@ from hvac_cad.export.gost_stamp import (
 )
 from hvac_cad.export.silencers import SilencerGeometry, build_silencer_geometry
 from hvac_cad.export.specification import (
-    RoomExplicationRow,
-    SpecRow,
     build_equipment_specification,
     build_room_explication,
 )
-from hvac_cad.gui.scene.box_geometry import box_rect, box_size, segment_end_points
+from hvac_cad.gui.scene.box_geometry import box_rect, box_size
 from hvac_cad.gui.scene.fitting_geometry import FittingGeometry
 from hvac_cad.gui.scene.reducer_geometry import (
     ReducerGeometry,
     reducer_callout_points,
-    reducer_callout_text,
 )
 
 # Нижний предел ширины воздуховода на листе, мм. Всё, что шире, рисуется в реальный размер
@@ -242,8 +242,8 @@ def _single_line_points(
     ln = math.hypot(bx - ax, by - ay)
     if ln > 1e-6:
         ux, uy = (bx - ax) / ln, (by - ay) / ln
-        ta = min(damper_half_length_mm(seg.diameter_mm, True), ln * 0.4) if (sn and sn.node_type == NodeType.DAMPER) else 0.0
-        tb = min(damper_half_length_mm(seg.diameter_mm, True), ln * 0.4) if (en and en.node_type == NodeType.DAMPER) else 0.0
+        ta = min(damper_half_length_mm(seg.plan_width_mm, True), ln * 0.4) if (sn and sn.node_type == NodeType.DAMPER) else 0.0
+        tb = min(damper_half_length_mm(seg.plan_width_mm, True), ln * 0.4) if (en and en.node_type == NodeType.DAMPER) else 0.0
         if ta + tb < ln - 1.0:
             pts = ((ax + ux * ta, ay + uy * ta), (bx - ux * tb, by - uy * tb))
     return pts
@@ -343,10 +343,11 @@ def _pick_segment_label(
     side: bool,
 ) -> str | None:
     """Выбрать подпись участка, которая помещается на видимой части трубы."""
-    full = f"Ø{seg.diameter_mm}"
+    sec = seg.section_label
+    full = sec
     if seg.flow_m3h > 0:
         full += f" ({seg.flow_m3h:.0f} м³/ч)"
-    short = f"Ø{seg.diameter_mm}"
+    short = sec
     for txt in (full, short):
         need = 3.0 if side else text_width_mm(txt) + 1.5
         if avail_mm >= need:
@@ -662,14 +663,19 @@ def _draw_plan_vector_pdf(
     clip.rect(tf.box_left_mm * mm, tf.box_bottom_mm * mm, tf.box_w_mm * mm, tf.box_h_mm * mm)
     c.clipPath(clip, stroke=0, fill=0)
     for u in project.underlays:
-        if u.image_path and Path(u.image_path).is_file():
+        img_source = None
+        if getattr(u, "image_blob", None):
+            img_source = io.BytesIO(u.image_blob)
+        elif u.image_path and Path(u.image_path).is_file():
+            img_source = u.image_path
+        if img_source is not None:
             img_w_world = (u.image_width_px or 1000) * u.mm_per_px
             img_h_world = (u.image_height_px or 1000) * u.mm_per_px
             x0, y_top = tf.to_sheet_mm(0.0, 0.0)
             x1, y_bot = tf.to_sheet_mm(img_w_world, img_h_world)
             try:
                 c.drawImage(
-                    ImageReader(u.image_path),
+                    ImageReader(img_source),
                     x0 * mm,
                     y_bot * mm,
                     width=(x1 - x0) * mm,
@@ -892,13 +898,14 @@ def export_project_to_pdf(
     geom = get_sheet_frame_geometry(project.meta.sheet_format)
     explication = build_room_explication(project)
     spec_rows = build_equipment_specification(project, catalog_repo)
+    sys_schedule = build_systems_schedule(project, catalog_repo=catalog_repo)
     sil_geo = build_silencer_geometry(project, catalog_repo)
 
     # Right column above title block (185 mm wide) holds tables on Sheet 1
     right_col_w = STAMP_WIDTH_MM
     available_table_h_mm = geom.frame_height_mm - STAMP_HEIGHT_MM - 16.0
     row_h = 5.2
-    needed_h = (len(explication) + len(spec_rows) + 4) * row_h + 12.0
+    needed_h = (len(sys_schedule) + len(explication) + len(spec_rows) + 6) * row_h + 18.0
     overflow_to_sheet2 = (
         project.meta.allow_table_overflow_sheet and needed_h > available_table_h_mm
     )
@@ -926,6 +933,31 @@ def export_project_to_pdf(
     if not overflow_to_sheet2:
         table_x = geom.stamp_left_mm
         cur_y = geom.frame_top_mm - 6.0
+
+        sys_rows_str = [
+            [
+                r.system_code,
+                r.unit_or_fan_name,
+                f"{r.flow_m3h:.0f}",
+                f"{r.pressure_pa:.0f}",
+                f"{r.heater_power_kw:.2f}" if r.heater_power_kw > 0 else "—",
+            ]
+            for r in sys_schedule
+        ]
+        if sys_rows_str:
+            cur_y = _draw_pdf_table(
+                c,
+                table_x,
+                cur_y,
+                [18.0, 89.0, 26.0, 26.0, 26.0],
+                ["Сист.", "Оборудование", "L, м³/ч", "ΔP, Па", "Qт, кВт"],
+                sys_rows_str,
+                "Характеристика систем (ГОСТ 21.602-2016)",
+                font_reg,
+                font_bold,
+                row_h_mm=row_h,
+            )
+            cur_y -= 9.0
 
         exp_rows_str = [
             [r.number, r.name, f"{r.area_m2:.1f}", f"{r.volume_m3:.0f}", f"{r.supply_m3h:.0f}", f"{r.exhaust_m3h:.0f}"]
@@ -986,6 +1018,33 @@ def export_project_to_pdf(
         )
         cur_y = geom.frame_top_mm - 8.0
         left_x = geom.frame_left_mm + 6.0
+
+        sys_rows_str = [
+            [
+                r.system_code,
+                r.served_rooms,
+                r.unit_or_fan_name,
+                f"{r.flow_m3h:.0f}",
+                f"{r.pressure_pa:.0f}",
+                f"{r.heater_power_kw:.2f}" if r.heater_power_kw > 0 else "—",
+                f"{r.recovered_heat_kw:.2f}" if r.recovered_heat_kw > 0 else "—",
+            ]
+            for r in sys_schedule
+        ]
+        if sys_rows_str:
+            cur_y = _draw_pdf_table(
+                c,
+                left_x,
+                cur_y,
+                [20.0, 64.0, 86.0, 28.0, 26.0, 26.0, 24.0],
+                ["Сист.", "Помещения", "Оборудование", "L, м³/ч", "ΔP, Па", "Qкал, кВт", "Qрек, кВт"],
+                sys_rows_str,
+                "Характеристика отопительно-вентиляционных систем (ГОСТ 21.602-2016)",
+                font_reg,
+                font_bold,
+                row_h_mm=6.0,
+            )
+            cur_y -= 12.0
 
         exp_rows_str = [
             [r.number, r.name, f"{r.area_m2:.1f}", f"{r.volume_m3:.0f}", f"{r.supply_m3h:.0f}", f"{r.exhaust_m3h:.0f}"]
@@ -1082,9 +1141,14 @@ def export_project_to_png(
     bw_x0, bw_y0 = tf.from_sheet_mm(tf.box_left_mm, tf.box_bottom_mm + tf.box_h_mm)
     bw_x1, bw_y1 = tf.from_sheet_mm(tf.box_left_mm + tf.box_w_mm, tf.box_bottom_mm)
     for u in project.underlays:
-        if u.image_path and Path(u.image_path).is_file():
+        img_source = None
+        if getattr(u, "image_blob", None):
+            img_source = io.BytesIO(u.image_blob)
+        elif u.image_path and Path(u.image_path).is_file():
+            img_source = u.image_path
+        if img_source is not None:
             try:
-                underlay_img = Image.open(u.image_path).convert("RGBA")
+                underlay_img = Image.open(img_source).convert("RGBA")
                 img_w_world = (u.image_width_px or underlay_img.width) * u.mm_per_px
                 img_h_world = (u.image_height_px or underlay_img.height) * u.mm_per_px
                 if img_w_world <= 0 or img_h_world <= 0:
@@ -1496,6 +1560,28 @@ def export_project_to_png(
         return cy
 
     cur_y = geom.frame_top_mm - 7.0
+    sys_schedule = build_systems_schedule(project, catalog_repo=catalog_repo)
+    if sys_schedule:
+        sys_rows = [
+            [
+                r.system_code,
+                r.unit_or_fan_name,
+                f"{r.flow_m3h:.0f}",
+                f"{r.pressure_pa:.0f}",
+                f"{r.heater_power_kw:.1f}" if r.heater_power_kw > 0 else "—",
+            ]
+            for r in sys_schedule[:8]
+        ]
+        cur_y = draw_pil_table(
+            sx,
+            cur_y,
+            [18.0, 89.0, 26.0, 26.0, 26.0],
+            ["Сист.", "Оборудование", "L, м³/ч", "ΔP, Па", "Qт, кВт"],
+            sys_rows,
+            "Характеристика систем (ГОСТ 21.602-2016)",
+        )
+        cur_y -= 9.0
+
     if explication:
         exp_rows = [
             [r.number, r.name, f"{r.area_m2:.1f}", f"{r.volume_m3:.0f}", f"{r.supply_m3h:.0f}", f"{r.exhaust_m3h:.0f}"]

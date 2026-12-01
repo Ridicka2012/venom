@@ -25,9 +25,8 @@ from hvac_cad.export.duct_layout import (
     build_reducer_geometries,
 )
 from hvac_cad.export.silencers import build_silencer_geometry
-from hvac_cad.gui.scene.box_geometry import box_rect, segment_end_points
+from hvac_cad.gui.scene.box_geometry import box_rect
 from hvac_cad.gui.scene.geometry import damper_half_length_mm
-from hvac_cad.gui.scene.reducer_geometry import reducer_callout_points, reducer_callout_text
 
 LABEL_HEIGHT_MM = 120.0
 # Примерная ширина одного знака подписи (для проверки, помещается ли подпись на трубе).
@@ -159,11 +158,11 @@ def export_project_to_dxf(
         if ga is not None:
             trim_a = min(ga.length_mm / 2.0, length * 0.9)
         elif a_node.node_type == NodeType.DAMPER:
-            trim_a = min(damper_half_length_mm(seg.diameter_mm, True), length * 0.4)
+            trim_a = min(damper_half_length_mm(seg.plan_width_mm, True), length * 0.4)
         if gb is not None:
             trim_b = min(gb.length_mm / 2.0, length * 0.9)
         elif b_node.node_type == NodeType.DAMPER:
-            trim_b = min(damper_half_length_mm(seg.diameter_mm, True), length * 0.4)
+            trim_b = min(damper_half_length_mm(seg.plan_width_mm, True), length * 0.4)
         if trim_a <= 0.0 and trim_b <= 0.0:
             return pts
         if trim_a + trim_b >= length - 1.0:
@@ -200,14 +199,18 @@ def export_project_to_dxf(
                         )
 
         # Подпись рядом с трубой (если помещается на видимой части)
-        full_plain = f"D{seg.diameter_mm}"
-        full_dxf = f"%%c{seg.diameter_mm}"
+        if seg.is_rect:
+            short_plain = f"{seg.rect_width_mm}x{seg.rect_height_mm}"
+            short_dxf = short_plain
+        else:
+            short_plain = f"D{seg.diameter_mm}"
+            short_dxf = f"%%c{seg.diameter_mm}"
+        full_plain = short_plain
+        full_dxf = short_dxf
         if seg.flow_m3h > 0:
             tail = f" ({seg.flow_m3h:.0f} m3/h)"
             full_plain += tail
             full_dxf += tail
-        short_plain = f"D{seg.diameter_mm}"
-        short_dxf = f"%%c{seg.diameter_mm}"
 
         chosen: tuple[str, int] | None = None
         for plain, dxf_txt in ((full_plain, full_dxf), (short_plain, short_dxf)):

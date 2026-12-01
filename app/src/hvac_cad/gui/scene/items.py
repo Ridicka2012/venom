@@ -123,6 +123,9 @@ class _ScreenLabel(QGraphicsSimpleTextItem):
         option: QStyleOptionGraphicsItem,
         widget: QWidget | None = None,
     ) -> None:
+        sc = self.scene()
+        if sc is not None and getattr(sc, "hide_all_labels", False):
+            return
         scale = 1.0
         if widget is not None:
             view = widget.parentWidget()
@@ -193,6 +196,9 @@ class _ReducerCallout(QGraphicsItem):
         widget: QWidget | None = None,
     ) -> None:
         del option, widget
+        sc = self.scene()
+        if sc is not None and getattr(sc, "hide_all_labels", False):
+            return
         if not self._text:
             return
         x1, x2, s_left = self._shelf_endpoints()
@@ -307,10 +313,10 @@ class DuctGraphicsItem(QGraphicsItem):
         other = incident[0] if incident[1] is self else incident[1]
         if other is self:
             return zero
-        d_me = float(self.segment.diameter_mm)
-        d_ot = float(other.segment.diameter_mm)
+        d_me = self.segment.plan_width_mm
+        d_ot = other.segment.plan_width_mm
         if d_me >= d_ot - 0.5:
-            return zero  # это труба большого диаметра: смещения нет
+            return zero  # это труба большой ширины: смещения нет
         big_dir = other.dir_from_node(node.id)
         if big_dir is None:
             return zero
@@ -375,13 +381,13 @@ class DuctGraphicsItem(QGraphicsItem):
             if rg is not None:
                 ta = min(rg.length_mm / 2.0, length * 0.45)
         elif self.start_node.node_type == NodeType.DAMPER:
-            ta = min(damper_half_length_mm(self.segment.diameter_mm, True), length * 0.4)
+            ta = min(damper_half_length_mm(self.segment.plan_width_mm, True), length * 0.4)
         if self.end_node.node_type == NodeType.REDUCER:
             rg = sc.reducer_geometry(self.end_node)
             if rg is not None:
                 tb = min(rg.length_mm / 2.0, length * 0.45)
         elif self.end_node.node_type == NodeType.DAMPER:
-            tb = min(damper_half_length_mm(self.segment.diameter_mm, True), length * 0.4)
+            tb = min(damper_half_length_mm(self.segment.plan_width_mm, True), length * 0.4)
         return (
             (a[0] + u[0] * ta, a[1] + u[1] * ta),
             (b[0] - u[0] * tb, b[1] - u[1] * tb),
@@ -455,7 +461,7 @@ class DuctGraphicsItem(QGraphicsItem):
                 dir_a, dir_b, la, lb = my_dir, other_dir, length, other.axis_length()
             else:
                 dir_a, dir_b, la, lb = other_dir, my_dir, other.axis_length(), length
-            dmin = min(float(self.segment.diameter_mm), float(other.segment.diameter_mm))
+            dmin = min(self.segment.plan_width_mm, other.segment.plan_width_mm)
             eg = elbow_bend_geometry(corner, dir_a, dir_b, dmin, la, lb)
             if eg is not None:
                 res["trim"] = eg.trim_mm
@@ -470,7 +476,7 @@ class DuctGraphicsItem(QGraphicsItem):
                 if d is None:
                     return res
                 dirs.append(d)
-            diams = [float(it.segment.diameter_mm) for it in incident]
+            diams = [it.segment.plan_width_mm for it in incident]
             ids = [it.segment.id or 0 for it in incident]
             pair = _pick_main_pair(dirs, diams, ids)
             if pair is None:
@@ -490,7 +496,7 @@ class DuctGraphicsItem(QGraphicsItem):
                     if k in (i, j):
                         continue
                     op = tee_opening(
-                        corner, main_axis, main_d, dirs[k], float(it.segment.diameter_mm)
+                        corner, main_axis, main_d, dirs[k], it.segment.plan_width_mm
                     )
                     if op is None:
                         continue
@@ -517,7 +523,7 @@ class DuctGraphicsItem(QGraphicsItem):
         seg = self.segment
         a, b = self.end_points()
         length = math.hypot(b[0] - a[0], b[1] - a[1])
-        diam = float(seg.diameter_mm)
+        diam = seg.plan_width_mm
         half = diam / 2.0
         margin = half + 80.0
         if length < 1.0:
@@ -549,7 +555,7 @@ class DuctGraphicsItem(QGraphicsItem):
         gaps: dict[int, list[tuple[float, float]]] = {1: [], -1: []}
         for side, s0, s1 in res_s["gaps"] + res_e["gaps"]:
             gaps[side].append((s0, s1))
-        flexible = is_flexible_segment(seg)
+        flexible = is_flexible_segment(seg) and not seg.is_rect
         wave_amp = diam * 0.10
         wave_len = max(diam * 0.55, 40.0)
         if hi[1] - lo[1] > 1.0 and hi[-1] - lo[-1] > 1.0:
@@ -624,7 +630,7 @@ class DuctGraphicsItem(QGraphicsItem):
 
     # ------------------------------------------------------------------ labels / updates
     def refresh_label_text(self) -> None:
-        txt = f"ø{self.segment.diameter_mm}"
+        txt = self.segment.short_section_label
         if self.segment.flow_m3h > 0:
             txt += f" / L{self.segment.flow_m3h:.0f}"
         self._label_item.setText(txt)
@@ -662,7 +668,7 @@ class DuctGraphicsItem(QGraphicsItem):
         path.moveTo(a[0], a[1])
         path.lineTo(b[0], b[1])
         stroker = QPainterPathStroker()
-        stroker.setWidth(max(float(self.segment.diameter_mm), 160.0))
+        stroker.setWidth(max(self.segment.plan_width_mm, 160.0))
         return stroker.createStroke(path)
 
     def paint(
@@ -790,13 +796,13 @@ class NodeGraphicsItem(QGraphicsItem):
         return self.node.node_type in (NodeType.JUNCTION, NodeType.CROSS)
 
     def _damper_axis_and_diam(self) -> tuple[Point, float]:
-        """Единичный вектор оси и диаметр трубы под дроссель-клапаном."""
+        """Единичный вектор оси и ширина трубы под дроссель-клапаном."""
         sc = self.scene()
         diam = 160.0
         if sc is not None and self.node.id is not None and hasattr(sc, "incident_ducts"):
             ducts = sc.incident_ducts(self.node.id)
             if ducts:
-                diam = max(float(it.segment.diameter_mm) for it in ducts)
+                diam = max(it.segment.plan_width_mm for it in ducts)
                 d = ducts[0].dir_from_node(self.node.id)
                 if d is not None:
                     return d, diam
@@ -983,7 +989,23 @@ class NodeGraphicsItem(QGraphicsItem):
         painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.setPen(outline)
         painter.drawPolygon(poly)
+        sc = self.scene()
+        is_shape_trans = False
+        if sc is not None and self.node.id is not None and hasattr(sc, "incident_ducts"):
+            inc = sc.incident_ducts(self.node.id)
+            if len(inc) == 2 and inc[0].segment.is_rect != inc[1].segment.is_rect:
+                is_shape_trans = True
         cx, cy = self.node.x_mm, self.node.y_mm
+        if is_shape_trans and not single and len(g.polygon) == 4:
+            # Грани пирамидально-конического перехода прям.↔кругл. по ГОСТ 21.205
+            crease = QPen(self.color.darker(115))
+            crease.setWidthF(1.0)
+            crease.setCosmetic(True)
+            painter.setPen(crease)
+            lp = self._local_polygon(g)
+            mid_end = ((lp[2][0] + lp[3][0]) * 0.5, (lp[2][1] + lp[3][1]) * 0.5)
+            painter.drawLine(QPointF(*lp[0]), QPointF(*mid_end))
+            painter.drawLine(QPointF(*lp[1]), QPointF(*mid_end))
         p, q = g.axis_line
         if single:
             axis_pen = QPen(QColor("#FF9900") if selected else self.color)
@@ -1015,7 +1037,7 @@ class NodeGraphicsItem(QGraphicsItem):
             d = it.dir_from_node(node.id)
             if d is None:
                 return None
-            arms.append(FittingArm(d, float(it.segment.diameter_mm), it.segment.id or 0))
+            arms.append(FittingArm(d, it.segment.plan_width_mm, it.segment.id or 0))
         try:
             return build_fitting_geometry(
                 node.node_type,
@@ -1529,3 +1551,46 @@ def build_calibration_marker_path(p1: QPointF, p2: QPointF | None = None) -> QPa
         path.moveTo(p2.x(), p2.y() - cross)
         path.lineTo(p2.x(), p2.y() + cross)
     return path
+
+
+class RulerBadgeItem(QGraphicsItem):
+    """Screen-space pill badge showing live distance, meters, ΔX/ΔY, and angle for the Ruler tool."""
+
+    def __init__(self, parent: QGraphicsItem | None = None) -> None:
+        super().__init__(parent)
+        self.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIgnoresTransformations, True)
+        self.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
+        self.setZValue(95)
+        self._text = ""
+        self._font = QFont("Segoe UI", 9, QFont.Weight.Bold)
+        self._w = 0.0
+        self._h = 18.0
+
+    def set_text(self, text: str) -> None:
+        self.prepareGeometryChange()
+        self._text = text
+        fm = QFontMetricsF(self._font)
+        self._w = fm.horizontalAdvance(text) + 16.0
+        self._h = fm.height() + 8.0
+        self.update()
+
+    def boundingRect(self) -> QRectF:
+        return QRectF(-self._w / 2.0 - 4.0, -self._h - 14.0, self._w + 8.0, self._h + 18.0)
+
+    def paint(
+        self,
+        painter: QPainter,
+        option: QStyleOptionGraphicsItem,
+        widget: QWidget | None = None,
+    ) -> None:
+        del option, widget
+        if not self._text:
+            return
+        rect = QRectF(-self._w / 2.0, -self._h - 10.0, self._w, self._h)
+        painter.setPen(QPen(QColor("#7B1FA2"), 1.4))
+        painter.setBrush(QBrush(QColor(255, 250, 255, 238)))
+        painter.drawRoundedRect(rect, 5.0, 5.0)
+        painter.setFont(self._font)
+        painter.setPen(QColor("#4A148C"))
+        painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, self._text)
+

@@ -25,15 +25,50 @@ DEFAULT_CATALOG_DB_PATH = get_app_data_dir() / "catalog.db"
 # Visual system colors (per HVAC design conventions)
 SUPPLY_COLOR_HEX = "#0055FF"   # Приток — синий
 EXHAUST_COLOR_HEX = "#DD2222"  # Вытяжка — красный
+SUPPLY_SYSTEM_PALETTE: tuple[str, ...] = (
+    "#0055FF",  # П1 — классический синий
+    "#0088CC",  # П2 — голубой
+    "#0D9488",  # П3 — бирюзовый
+    "#2563EB",  # П4 — индиго
+)
+EXHAUST_SYSTEM_PALETTE: tuple[str, ...] = (
+    "#DD2222",  # В1 — красный (общеобменная вытяжка)
+    "#D97706",  # В2 — янтарно-оранжевый (санузлы)
+    "#9333EA",  # В3 — фиолетовый (кухонный зонт / местные отсосы)
+    "#BE185D",  # В4 — бордово-малиновый
+)
 # Engineering defaults (SP 60.13330.2020, air at t=20°C, p=101.325 kPa)
 AIR_DENSITY_KG_M3 = 1.204
 AIR_KINEMATIC_VISCOSITY_M2_S = 15.06e-6
+AIR_VOLUMETRIC_HEAT_FACTOR_KW = 0.000336  # c_p * rho / 3600 ≈ 0.000336 кВт/(м³·ч·°C)
+DEFAULT_OUTDOOR_WINTER_TEMP_C = -26.0
+DEFAULT_INDOOR_TEMP_C = 20.0
+DEFAULT_SUPPLY_TARGET_TEMP_C = 20.0
 DEFAULT_STEEL_ROUGHNESS_MM = 0.1  # Оцинкованная сталь (спирально-навивная/прямошовная)
 DEFAULT_ELBOW_RADIUS_RATIO = 1.0  # R/D стандартного отвода
 # Standard round duct diameters (mm) per catalog "Арктос" (круглые воздуховоды)
 STANDARD_ROUND_DIAMETERS_MM: tuple[int, ...] = (
     100, 125, 160, 200, 224, 250, 280, 300, 315, 355,
     400, 450, 500, 630, 710, 800, 1000, 1120, 1250,
+)
+# Стандартные прямоугольные сечения воздуховодов (ширина A × высота B, мм) по СП 60.13330 / ГОСТ
+STANDARD_RECT_SIZES_MM: tuple[tuple[int, int], ...] = (
+    (150, 100),
+    (204, 60),
+    (200, 100),
+    (250, 100),
+    (250, 150),
+    (300, 100),
+    (300, 150),
+    (300, 200),
+    (400, 150),
+    (400, 200),
+    (400, 250),
+    (500, 250),
+    (500, 300),
+    (600, 300),
+    (600, 400),
+    (800, 400),
 )
 # Длина стандартного прямого куска воздуховода (мм): на каждом стыке кусков ставится ниппель
 STANDARD_DUCT_PIECE_LENGTH_MM = 3000.0

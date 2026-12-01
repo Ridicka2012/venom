@@ -109,19 +109,19 @@ def build_reducer_geometry(
     node,
     neighbours: list[tuple[Point, float]],
     single_line: bool = False,
+    allow_equal_width: bool = False,
 ) -> ReducerGeometry | None:
     """Построить переход.
 
-    neighbours — два элемента (единичный вектор от узла к соседней трубе, диаметр трубы).
-    Возвращает None, если это не переход на прямом участке (не два участка,
-    диаметры равны или трубы идут не по одной прямой).
+    neighbours — два элемента (единичный вектор от узла к соседней трубе, видимая ширина трубы).
+    Возвращает None, если это не переход на прямом участке.
     """
     if getattr(node, "node_type", None) != NodeType.REDUCER:
         return None
     if len(neighbours) != 2:
         return None
     (dir1, d1), (dir2, d2) = neighbours
-    if abs(d1 - d2) < 0.5:
+    if abs(d1 - d2) < 0.5 and not allow_equal_width:
         return None
     if dir1[0] * dir2[0] + dir1[1] * dir2[1] > -0.94:
         return None
@@ -137,7 +137,10 @@ def build_reducer_geometry(
         return None
     u: Point = (ax / norm, ay / norm)
 
-    length, found = reducer_length_mm(int(round(big)), int(round(small)))
+    if abs(big - small) < 0.5:
+        length, found = 120, True
+    else:
+        length, found = reducer_length_mm(int(round(big)), int(round(small)))
     length = float(length)
 
     if single_line:

@@ -26,13 +26,26 @@ from hvac_cad.calc.local_resistance import (
     calc_reducer_zeta,
     calc_tee_zeta,
 )
+from hvac_cad.calc.network_automation import (
+    AutoSizeSummary,
+    UnitThermalResult,
+    auto_balance_network_dampers,
+    auto_size_network_ducts,
+    build_systems_schedule,
+    calculate_unit_thermal_balance,
+)
 
 __all__ = [
     "ROOM_TYPE_PRESETS",
+    "AutoSizeSummary",
     "BuildingAirBalanceSummary",
     "ProjectRoomCoverageSummary",
     "RoomTypeNormPreset",
+    "UnitThermalResult",
     "apply_room_type_preset",
+    "auto_balance_network_dampers",
+    "auto_size_network_ducts",
+    "build_systems_schedule",
     "calc_cross_zeta",
     "calc_damper_zeta",
     "calc_elbow_zeta",
@@ -40,6 +53,7 @@ __all__ = [
     "calc_reducer_zeta",
     "calc_tee_zeta",
     "calculate_building_air_balance",
+    "calculate_unit_thermal_balance",
     "calculate_network_aerodynamics",
     "calculate_project_room_coverage",
     "calculate_room_air_exchange",

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import ctypes.util
 import math
-import sqlite3
 from pathlib import Path
 
 import pytest
@@ -18,7 +17,6 @@ from hvac_cad.db import (
     open_connection,
     seed_catalog_if_empty,
 )
-from hvac_cad.db.schema_project import PROJECT_SCHEMA_VERSION
 from hvac_cad.domain.enums import NodeType, SystemType, UnitPort
 from hvac_cad.domain.project_models import (
     DuctSegment,

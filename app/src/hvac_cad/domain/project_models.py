@@ -1,16 +1,23 @@
 """Project-level domain models stored in *.hvac.sqlite."""
 from __future__ import annotations
+
+import math
 from dataclasses import dataclass, field
+
 from hvac_cad.config import (
     DEFAULT_FAN_FLOW_RESERVE_PCT,
     DEFAULT_FAN_PRESSURE_RESERVE_PCT,
+    DEFAULT_INDOOR_TEMP_C,
+    DEFAULT_OUTDOOR_WINTER_TEMP_C,
     DEFAULT_STEEL_ROUGHNESS_MM,
+    DEFAULT_SUPPLY_TARGET_TEMP_C,
     SUPPLY_COLOR_HEX,
 )
 from hvac_cad.domain.enums import (
     BOX_NODE_TYPES,
     AirCalcMethod,
     DuctRenderMode,
+    DuctShape,
     HeaterType,
     NodeType,
     ReducerFlatSide,
@@ -20,6 +27,7 @@ from hvac_cad.domain.enums import (
     SystemType,
     UnitPort,
 )
+
 # Значения по умолчанию для коллектора и установок
 DEFAULT_COLLECTOR_ZETA = 1.0          # КМС слияния потоков в коллекторе
 DEFAULT_UNIT_LOSS_PA = 150.0          # Потеря давления установки, Па
@@ -27,12 +35,15 @@ DEFAULT_HEATER_LOSS_PA = 50.0         # Потеря давления нагре
 DEFAULT_RECOVERY_EFF_PCT = 70.0       # КПД рекуперации, %
 DEFAULT_UMBRELLA_ZETA = 1.3           # КМС зонта вытяжного
 DEFAULT_UMBRELLA_FLOW_M3H = 500.0     # Расход по умолчанию для вытяжного зонта 600×900, м³/ч
+
 _DEFAULT_BOX_SIZE_MM: dict[NodeType, tuple[float, float]] = {
     NodeType.COLLECTOR: (300.0, 700.0),
     NodeType.ERV: (1200.0, 800.0),
     NodeType.SUPPLY_UNIT: (1000.0, 600.0),
     NodeType.UMBRELLA: (600.0, 900.0),
 }
+
+
 @dataclass(slots=True)
 class ProjectMeta:
     id: int = 1
@@ -47,6 +58,11 @@ class ProjectMeta:
     sheet_scale_text: str = "1:100"
     duct_render_mode: DuctRenderMode = DuctRenderMode.DOUBLE_LINE
     allow_table_overflow_sheet: bool = True
+    outdoor_winter_temp_c: float = DEFAULT_OUTDOOR_WINTER_TEMP_C
+    indoor_temp_c: float = DEFAULT_INDOOR_TEMP_C
+    supply_target_temp_c: float = DEFAULT_SUPPLY_TARGET_TEMP_C
+
+
 @dataclass(slots=True)
 class UnderlayPlan:
     id: int | None = None
@@ -60,9 +76,14 @@ class UnderlayPlan:
     calib_p2_y_px: float = 0.0
     calib_real_dist_mm: float = 1000.0
     mm_per_px: float = 10.0  # По умолчанию 1 px = 10 мм до калибровки
+    image_blob: bytes | None = None  # Сжатое изображение подложки внутри файла проекта
+    pdf_page: int = 1
+
+
 @dataclass(slots=True)
 class Room:
     """Room parameters for air exchange calculation per SP 60.13330.2020 / SP 54.13330."""
+
     id: int | None = None
     number: str = "101"
     name: str = "Помещение"
@@ -70,7 +91,7 @@ class Room:
     area_m2: float = 20.0
     height_m: float = 3.0
     occupants_count: int = 2
-    norm_flow_per_person_m3h: float = 60.0  # СП 60.13330 Прил. И (без естеств. проветривания = 60, с окнами = 30)
+    norm_flow_per_person_m3h: float = 60.0  # СП 60.13330 Прил. И
     supply_rate_1h: float = 1.0             # Кратность притока, 1/ч
     exhaust_rate_1h: float = 1.0            # Кратность вытяжки, 1/ч
     calc_method: AirCalcMethod = AirCalcMethod.MAX_OF_RATE_AND_PEOPLE
@@ -79,9 +100,12 @@ class Room:
     calc_supply_m3h: float = 0.0
     calc_exhaust_m3h: float = 0.0
     polygon_json: str = "[]"                # Контур помещения на плане (список [x_mm, y_mm])
+
     @property
     def volume_m3(self) -> float:
         return self.area_m2 * self.height_m
+
+
 @dataclass(slots=True)
 class VentSystem:
     id: int | None = None
@@ -92,9 +116,12 @@ class VentSystem:
     fan_catalog_id: int | None = None
     fan_reserve_flow_pct: float = DEFAULT_FAN_FLOW_RESERVE_PCT
     fan_reserve_pressure_pct: float = DEFAULT_FAN_PRESSURE_RESERVE_PCT
+
+
 @dataclass(slots=True)
 class NetworkNode:
     """Topological node of the duct network (coordinates in real mm)."""
+
     id: int | None = None
     system_id: int = 0
     node_type: NodeType = NodeType.JUNCTION
@@ -109,38 +136,40 @@ class NetworkNode:
     flow_m3h: float = 0.0
     zeta_override: float | None = None
     label: str = ""
-    silencer_catalog_id: int | None = None  # Ссылка на справочник глушителей (узел SILENCER)
+    silencer_catalog_id: int | None = None
     # --- Коллектор и установки (прямоугольный бокс) ---
-    width_mm: float = 0.0                   # Ширина бокса / значка, мм (0 — не используется)
-    height_mm: float = 0.0                  # Высота бокса / значка, мм
-    unit_loss_pa: float = 0.0               # Потеря давления установки, Па
-    recovery_eff_pct: float = DEFAULT_RECOVERY_EFF_PCT  # КПД рекуперации, % (только для ПВУ)
-    heater_enabled: bool = False            # Нагреватель включён
+    width_mm: float = 0.0
+    height_mm: float = 0.0
+    unit_loss_pa: float = 0.0
+    recovery_eff_pct: float = DEFAULT_RECOVERY_EFF_PCT
+    heater_enabled: bool = False
     heater_type: HeaterType = HeaterType.WATER
     heater_power_kw: float = 0.0
     heater_loss_pa: float = DEFAULT_HEATER_LOSS_PA
-    exhaust_system_id: int | None = None    # Вторая (вытяжная) система ПВУ
+    exhaust_system_id: int | None = None
     # --- Переход диаметра и дроссель-клапан ---
-    reducer_type: ReducerType = ReducerType.CENTRAL          # Тип перехода (узел REDUCER)
-    reducer_flat_side: ReducerFlatSide = ReducerFlatSide.LEFT  # Сторона прямой стенки у одностороннего перехода
-    damper_angle_deg: float = 0.0           # Угол открытия дроссель-клапана: 0 — открыт, 90 — закрыт
-    end_elbow_90: bool = True               # Вертикальный отвод 90° на конце ветки (опуск к решётке/диффузору)
+    reducer_type: ReducerType = ReducerType.CENTRAL
+    reducer_flat_side: ReducerFlatSide = ReducerFlatSide.LEFT
+    damper_angle_deg: float = 0.0
+    end_elbow_90: bool = True
+
     @property
     def is_box(self) -> bool:
-        """Узел рисуется прямоугольным боксом (коллектор, ПВУ, приточная установка)."""
         return self.node_type in BOX_NODE_TYPES
+
     @property
     def total_unit_loss_pa(self) -> float:
-        """Потеря давления установки с учётом нагревателя (если он включён)."""
         loss = self.unit_loss_pa
         if self.heater_enabled:
             loss += self.heater_loss_pa
         return loss
+
+
 def default_box_size_mm(node_type: NodeType) -> tuple[float, float]:
-    """Размер бокса по умолчанию (ширина, высота) для типа узла; (0, 0) если не бокс."""
     return _DEFAULT_BOX_SIZE_MM.get(node_type, (0.0, 0.0))
+
+
 def apply_box_defaults(node: NetworkNode, with_heater: bool = False) -> None:
-    """Заполняет у нового узла-бокса размеры и значения по умолчанию."""
     w, h = default_box_size_mm(node.node_type)
     node.width_mm = w
     node.height_mm = h
@@ -154,9 +183,12 @@ def apply_box_defaults(node: NetworkNode, with_heater: bool = False) -> None:
         node.zeta_override = DEFAULT_UMBRELLA_ZETA
         if node.flow_m3h <= 0.0:
             node.flow_m3h = DEFAULT_UMBRELLA_FLOW_M3H
+
+
 @dataclass(slots=True)
 class DuctSegment:
-    """Straight round duct segment between two NetworkNodes."""
+    """Straight round or rectangular duct segment between two NetworkNodes."""
+
     id: int | None = None
     system_id: int = 0
     start_node_id: int = 0
@@ -166,12 +198,75 @@ class DuctSegment:
     length_mm: float = 1000.0
     roughness_mm: float = DEFAULT_STEEL_ROUGHNESS_MM
     flow_m3h: float = 0.0
-    zeta_extra: float = 0.0  # Дополнительный КМС на участке (клапаны, сетки и т.п.)
-    start_port: UnitPort | None = None  # Патрубок установки на начале участка (если там ПВУ / установка)
-    end_port: UnitPort | None = None    # Патрубок установки на конце участка
+    zeta_extra: float = 0.0
+    start_port: UnitPort | None = None
+    end_port: UnitPort | None = None
+    duct_shape: DuctShape = DuctShape.ROUND
+    rect_width_mm: int = 0   # Ширина A (в плане), мм
+    rect_height_mm: int = 0  # Высота B, мм
+
+    @property
+    def is_rect(self) -> bool:
+        raw_shape = getattr(self.duct_shape, "value", self.duct_shape)
+        return str(raw_shape) == "rect" and self.rect_width_mm > 0 and self.rect_height_mm > 0
+
+    @property
+    def plan_width_mm(self) -> float:
+        """Видимая ширина воздуховода на плане (A для прямоугольного, ØD для круглого), мм."""
+        if self.is_rect:
+            return float(self.rect_width_mm)
+        return float(self.diameter_mm)
+
+    @property
+    def hydraulic_diameter_mm(self) -> float:
+        """Эквивалентный гидравлический диаметр Dг = 2AB/(A+B) (СП 60.13330), мм."""
+        if self.is_rect:
+            a = float(self.rect_width_mm)
+            b = float(self.rect_height_mm)
+            return (2.0 * a * b) / max(a + b, 1.0)
+        return float(self.diameter_mm)
+
+    @property
+    def area_equivalent_diameter_mm(self) -> float:
+        """Диаметр круглого воздуховода равной площади сечения sqrt(4*A*B/pi), мм."""
+        if self.is_rect:
+            return math.sqrt(4.0 * float(self.rect_width_mm) * float(self.rect_height_mm) / math.pi)
+        return float(self.diameter_mm)
+
+    @property
+    def area_m2(self) -> float:
+        """Живое сечение воздуховода, м²."""
+        if self.is_rect:
+            return (float(self.rect_width_mm) * float(self.rect_height_mm)) / 1_000_000.0
+        d_m = float(self.diameter_mm) / 1000.0
+        return math.pi * (d_m ** 2) / 4.0
+
+    @property
+    def section_label(self) -> str:
+        """Обозначение сечения по ГОСТ: '200×100' или 'Ø160'."""
+        if self.is_rect:
+            return f"{self.rect_width_mm}×{self.rect_height_mm}"
+        return f"Ø{self.diameter_mm}"
+
+    @property
+    def short_section_label(self) -> str:
+        """Краткая подпись на плане: '200×100' или 'ø160'."""
+        if self.is_rect:
+            return f"{self.rect_width_mm}×{self.rect_height_mm}"
+        return f"ø{self.diameter_mm}"
+
+    @property
+    def section_signature(self) -> tuple[str, int, int]:
+        """Уникальный ключ сечения для обнаружения переходов."""
+        if self.is_rect:
+            return ("rect", int(self.rect_width_mm), int(self.rect_height_mm))
+        return ("round", int(self.diameter_mm), 0)
+
+
 @dataclass(slots=True)
 class ProjectData:
     """Aggregated in-memory representation of a ventilation project."""
+
     meta: ProjectMeta = field(default_factory=ProjectMeta)
     underlays: list[UnderlayPlan] = field(default_factory=list)
     rooms: list[Room] = field(default_factory=list)

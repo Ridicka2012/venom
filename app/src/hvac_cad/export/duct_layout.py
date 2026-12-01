@@ -19,7 +19,6 @@ from hvac_cad.domain.enums import (
     NodeType,
     ReducerFlatSide,
     ReducerType,
-    UnitPort,
 )
 from hvac_cad.domain.project_models import DuctSegment, NetworkNode, ProjectData
 from hvac_cad.export.silencers import SilencerGeometry
@@ -369,10 +368,10 @@ class _Builder:
         if len(incident) != 2:
             return (0.0, 0.0)
         other_seg = incident[1] if incident[0] is seg else incident[0]
-        d_me = float(seg.diameter_mm)
-        d_other = float(other_seg.diameter_mm)
+        d_me = seg.plan_width_mm
+        d_other = other_seg.plan_width_mm
         if d_me >= d_other - 0.5:
-            return (0.0, 0.0)  # труба большого диаметра остаётся на месте
+            return (0.0, 0.0)  # труба большой ширины остаётся на месте
         # Направление от узла вдоль большой трубы
         o1, o2 = self._raw_pts(other_seg)
         if other_seg.start_node_id == node_id:
@@ -425,8 +424,8 @@ class _Builder:
             if len(incident) != 2:
                 continue
             a, b = incident
-            da = float(a.diameter_mm)
-            db = float(b.diameter_mm)
+            da = a.plan_width_mm
+            db = b.plan_width_mm
             if abs(da - db) < 0.5:
                 continue
             small = a if da < db else b
@@ -488,7 +487,7 @@ class _Builder:
         )
 
     def _diam(self, seg: DuctSegment) -> float:
-        return max(float(seg.diameter_mm), self.min_d)
+        return max(seg.plan_width_mm, self.min_d)
 
     def _length(self, seg: DuctSegment) -> float:
         a, b = self._pts(seg)
@@ -502,21 +501,23 @@ class _Builder:
 
     # ------------------------------------------------------------ переходы
     def reducer_geometry(self, node: NetworkNode, single_line: bool = False) -> ReducerGeometry | None:
-        """Трапеция перехода (None, если узел не стоит на прямом участке разных диаметров)."""
+        """Трапеция перехода (None, если узел не стоит на прямом участке разных сечений)."""
         if node.node_type != NodeType.REDUCER or node.id is None:
             return None
         key = (node.id, bool(single_line))
         if key in self._red_cache:
             return self._red_cache[key]
         neighbours: list[tuple[Point, float]] = []
+        inc_segs = self.incident.get(node.id, [])
         ok = True
-        for it in self.incident.get(node.id, []):
+        for it in inc_segs:
             d = self._dir_from(it, node.id)
             if d is None:
                 ok = False
                 break
-            neighbours.append((d, float(it.diameter_mm)))
-        g = build_reducer_geometry(node, neighbours, single_line) if ok else None
+            neighbours.append((d, it.plan_width_mm))
+        diff_sig = len(inc_segs) == 2 and inc_segs[0].section_signature != inc_segs[1].section_signature
+        g = build_reducer_geometry(node, neighbours, single_line, allow_equal_width=diff_sig) if ok else None
         self._red_cache[key] = g
         return g
 
@@ -572,7 +573,7 @@ class _Builder:
                 if d is None:
                     ok = False
                     break
-                arms.append(FittingArm(d, float(it.diameter_mm), it.id or 0))
+                arms.append(FittingArm(d, it.plan_width_mm, it.id or 0))
             if ok:
                 try:
                     geo = build_fitting_geometry(
@@ -661,7 +662,7 @@ class _Builder:
                 if d is None:
                     return res
                 dirs.append(d)
-            real_diams = [float(it.diameter_mm) for it in incident]
+            real_diams = [it.plan_width_mm for it in incident]
             ids = [it.id or 0 for it in incident]
             pair = _pick_main_pair(dirs, real_diams, ids)
             if pair is None:
@@ -835,7 +836,7 @@ def build_damper_layout(
     axis: Point | None = None
     for s in project.segments:
         if s.start_node_id == node.id or s.end_node_id == node.id:
-            diam = max(diam, float(s.diameter_mm))
+            diam = max(diam, s.plan_width_mm)
             if axis is None:
                 sn = nodes_by_id.get(s.start_node_id)
                 en = nodes_by_id.get(s.end_node_id)
