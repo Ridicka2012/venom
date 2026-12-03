@@ -583,12 +583,13 @@ class MainWindow(QMainWindow):
     def open_export_dialog(self) -> None:
         if self.project_repo is None:
             return
-        callouts_visible = not self._hide_all_labels_btn.isChecked()
+        labels_hidden = self._hide_all_labels_btn.isChecked()
         dlg = ExportDialog(
             self.project_repo,
             self.catalog_repo,
             self,
-            show_callouts=callouts_visible,
+            show_callouts=not labels_hidden,
+            hide_all_labels=labels_hidden,
         )
         dlg.exec()
 

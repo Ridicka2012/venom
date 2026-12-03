@@ -43,12 +43,13 @@ class ExportDialog(QDialog):
         catalog_repo: CatalogRepository,
         parent=None,
         show_callouts: bool = True,
+        hide_all_labels: bool = False,
     ) -> None:
         super().__init__(parent)
         self.project_repo = project_repo
         self.catalog_repo = catalog_repo
         self.setWindowTitle("Экспорт проектной документации (ГОСТ / СП 60.13330)")
-        self.setMinimumWidth(520)
+        self.setMinimumWidth(540)
 
         meta = self.project_repo.get_meta()
         layout = QVBoxLayout(self)
@@ -69,10 +70,33 @@ class ExportDialog(QDialog):
         if idx >= 0:
             self._format_combo.setCurrentIndex(idx)
 
-        self._overflow_chk = QCheckBox("Переносить большие таблицы на Лист 2 (для А3)")
+        self._overflow_chk = QCheckBox(
+            "Выносить таблицы на Лист 2 (А3), чтобы план этажа был в крупном масштабе"
+        )
         self._overflow_chk.setChecked(meta.allow_table_overflow_sheet)
-        self._show_callouts_chk = QCheckBox("Отображать выносные сноски ГОСТ на элементах плана")
-        self._show_callouts_chk.setChecked(bool(show_callouts))
+
+        self._label_mode_combo = QComboBox()
+        self._label_mode_combo.addItem(
+            "Выносные сноски ГОСТ + подписи воздуховодов (полный чертёж)",
+            "full",
+        )
+        self._label_mode_combo.addItem(
+            "Только подписи сечений и расходов на воздуховодах",
+            "ducts_only",
+        )
+        self._label_mode_combo.addItem(
+            "Без надписей и сносок (чистая схема трасс, как при H)",
+            "none",
+        )
+        if hide_all_labels:
+            init_mode = "none"
+        elif show_callouts:
+            init_mode = "full"
+        else:
+            init_mode = "ducts_only"
+        mode_idx = self._label_mode_combo.findData(init_mode)
+        if mode_idx >= 0:
+            self._label_mode_combo.setCurrentIndex(mode_idx)
 
         form.addRow("Шифр проекта:", self._code_edit)
         form.addRow("Наименование проекта:", self._name_edit)
@@ -82,7 +106,7 @@ class ExportDialog(QDialog):
         form.addRow("Проверил:", self._checker_edit)
         form.addRow("Формат листа ГОСТ:", self._format_combo)
         form.addRow("", self._overflow_chk)
-        form.addRow("", self._show_callouts_chk)
+        form.addRow("Надписи на плане:", self._label_mode_combo)
 
         # Output directory & base name
         dir_row = QHBoxLayout()
@@ -101,9 +125,9 @@ class ExportDialog(QDialog):
         self._chk_png = QCheckBox("PNG высокого разрешения (для просмотра без AutoCAD)")
         self._chk_png.setChecked(True)
         self._dpi_spin = QSpinBox()
-        self._dpi_spin.setRange(150, 300)
+        self._dpi_spin.setRange(150, 600)
         self._dpi_spin.setSingleStep(50)
-        self._dpi_spin.setValue(200)
+        self._dpi_spin.setValue(300)
         self._dpi_spin.setSuffix(" DPI")
         self._chk_xlsx = QCheckBox("Excel спецификация и аэродинамика (.xlsx)")
         self._chk_xlsx.setChecked(True)
@@ -154,7 +178,9 @@ class ExportDialog(QDialog):
         out_dir = Path(self._dir_edit.text().strip())
         base = self._base_name_edit.text().strip() or "vent_project"
         created: list[str] = []
-        callouts_on = self._show_callouts_chk.isChecked()
+        label_mode = str(self._label_mode_combo.currentData() or "full")
+        callouts_on = label_mode == "full"
+        duct_labels_on = label_mode in ("full", "ducts_only")
         try:
             if self._chk_pdf.isChecked():
                 p = export_project_to_pdf(
@@ -162,6 +188,7 @@ class ExportDialog(QDialog):
                     out_dir / f"{base}.pdf",
                     self.catalog_repo,
                     show_callouts=callouts_on,
+                    show_duct_labels=duct_labels_on,
                 )
                 created.append(str(p))
             if self._chk_png.isChecked():
@@ -171,6 +198,7 @@ class ExportDialog(QDialog):
                     self.catalog_repo,
                     dpi=self._dpi_spin.value(),
                     show_callouts=callouts_on,
+                    show_duct_labels=duct_labels_on,
                 )
                 created.append(str(p))
             if self._chk_xlsx.isChecked():

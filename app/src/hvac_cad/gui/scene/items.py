@@ -898,16 +898,20 @@ class NodeGraphicsItem(QGraphicsItem):
         visible: bool = True,
     ) -> None:
         """Установить универсальную выносную сноску по расчёту сцены."""
+        sc = self.scene()
+        hide_all = bool(sc is not None and getattr(sc, "hide_all_labels", False))
         if not visible or not text or anchor is None:
             if self._callout is not None:
                 self._callout.setVisible(False)
             if not self._is_box():
-                self._text.setVisible(not visible)
+                self._text.setVisible((not visible) and (not hide_all))
+            else:
+                self._text.setVisible(not hide_all)
             return
         co = self._ensure_callout()
         co.setPos(anchor[0] - self.node.x_mm, anchor[1] - self.node.y_mm)
         co.set_content(text, self.color.darker(145), dx_px, dy_px)
-        co.setVisible(True)
+        co.setVisible(not hide_all)
         if not self._is_box():
             self._text.setVisible(False)
 
@@ -1532,11 +1536,14 @@ class NodeGraphicsItem(QGraphicsItem):
             self._text.setPos(10, -16)
 
     def refresh_label(self) -> None:
+        sc = self.scene()
+        hide_all = bool(sc is not None and getattr(sc, "hide_all_labels", False))
         if self._is_box():
             self.prepareGeometryChange()
             self._text.setText(self._box_title())
             self._place_label()
             self._place_box_labels()
+            self._text.setVisible(not hide_all)
             self.update()
             return
         parts: list[str] = []
@@ -1557,6 +1564,8 @@ class NodeGraphicsItem(QGraphicsItem):
             parts.append(f"{self.node.damper_angle_deg:.0f}°")
         self._text.setText(": ".join(parts) if parts else "")
         self._place_label()
+        if hide_all:
+            self._text.setVisible(False)
         if self._is_reducer():
             self.refresh_reducer_geometry()
         else:

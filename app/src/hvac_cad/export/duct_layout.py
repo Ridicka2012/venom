@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 import copy
 import math
 from dataclasses import dataclass, field, replace
@@ -16,9 +17,12 @@ from hvac_cad.domain.duct_kinds import is_flexible_segment
 from hvac_cad.domain.enums import (
     BOX_NODE_TYPES,
     PORTED_BOX_TYPES,
+    UNIT_NODE_TYPES,
     NodeType,
     ReducerFlatSide,
     ReducerType,
+    SystemType,
+    UnitPort,
 )
 from hvac_cad.domain.project_models import DuctSegment, NetworkNode, ProjectData
 from hvac_cad.export.silencers import SilencerGeometry
@@ -67,6 +71,9 @@ class DuctLayout:
     walls: list[tuple[Point, Point]] = field(default_factory=list)
     polylines: list[list[Point]] = field(default_factory=list)  # волнистые стенки
     arcs: list[ElbowGeometry] = field(default_factory=list)
+    axis_lines: list[tuple[Point, Point]] = field(default_factory=list)  # осевые штрихпунктирные
+    arrow: list[Point] | None = None  # треугольник направления потока (как в items.py)
+    axis_dir: Point = (1.0, 0.0)  # единичный вектор вдоль оси трубы
     label_mid: Point = (0.0, 0.0)  # середина видимой части оси
     label_normal: Point = (0.0, -1.0)  # куда смещать подпись (в мм плана)
     label_len_mm: float = 0.0  # длина видимой части трубы
@@ -353,6 +360,7 @@ class _Builder:
     ) -> None:
         self.sil_geo = sil_geo
         self.min_d = max(0.0, float(min_diameter_mm))
+        self.systems_by_id = {s.id: s for s in project.systems if s.id is not None}
         self.nodes: dict[int, NetworkNode] = {n.id: n for n in project.nodes if n.id is not None}
         self.segs: list[DuctSegment] = [
             s
@@ -366,10 +374,102 @@ class _Builder:
                 self.incident.setdefault(s.end_node_id, []).append(s)
         self._red_cache: dict[tuple[int, bool], ReducerGeometry | None] = {}
         self._fit_cache: dict[tuple[int, bool], FittingGeometry | None] = {}
+        self._flow_cache: dict[int, int] = self._build_outward_cache()
         try:
             self._apply_visual_shifts()
         except Exception:
             pass
+
+    # ------------------------------------------------------------ направление потока (как в PlanScene)
+    def _fan_side_info(self, fan_id: int, first: DuctSegment) -> tuple[set[int], bool]:
+        seg_ids: set[int] = set()
+        has_terminal = False
+        if first.id is not None:
+            seg_ids.add(first.id)
+        far = first.end_node_id if first.start_node_id == fan_id else first.start_node_id
+        seen: set[int] = {fan_id, far}
+        queue: deque[int] = deque([far])
+        while queue:
+            nid = queue.popleft()
+            nd = self.nodes.get(nid)
+            if nd is not None and nd.node_type in (NodeType.TERMINAL, NodeType.UMBRELLA):
+                has_terminal = True
+            for seg in self.incident.get(nid, []):
+                if seg.id is not None:
+                    seg_ids.add(seg.id)
+                other = seg.end_node_id if seg.start_node_id == nid else seg.start_node_id
+                if other not in seen:
+                    seen.add(other)
+                    queue.append(other)
+        return seg_ids, has_terminal
+
+    def _build_outward_cache(self) -> dict[int, int]:
+        roots = [
+            nid
+            for nid, nd in self.nodes.items()
+            if nd.node_type in (NodeType.FAN, NodeType.RADIAL_FAN)
+            or nd.node_type in UNIT_NODE_TYPES
+        ]
+        out: dict[int, int] = {}
+        visited: set[int] = set(roots)
+        queue: deque[int] = deque(roots)
+        while queue:
+            nid = queue.popleft()
+            for seg in self.incident.get(nid, []):
+                if seg.id is None or seg.id in out:
+                    continue
+                if seg.start_node_id == nid:
+                    out[seg.id] = 1
+                    other = seg.end_node_id
+                else:
+                    out[seg.id] = -1
+                    other = seg.start_node_id
+                if other not in visited:
+                    visited.add(other)
+                    queue.append(other)
+        for nid in roots:
+            nd = self.nodes.get(nid)
+            if nd is None:
+                continue
+            if nd.node_type == NodeType.RADIAL_FAN:
+                for seg in self.incident.get(nid, []):
+                    p_on_fan = seg.start_port if seg.start_node_id == nid else seg.end_port
+                    if p_on_fan == UnitPort.DISCHARGE:
+                        dis_ids, _ = self._fan_side_info(nid, seg)
+                        for sid in dis_ids:
+                            if sid in out:
+                                out[sid] = -out[sid]
+                continue
+            if nd.node_type != NodeType.FAN:
+                continue
+            ducts = self.incident.get(nid, [])
+            if len(ducts) != 2:
+                continue
+            side_a = self._fan_side_info(nid, ducts[0])
+            side_b = self._fan_side_info(nid, ducts[1])
+            if side_a[1] != side_b[1]:
+                free_ids = side_a[0] if not side_a[1] else side_b[0]
+            else:
+                first_in = ducts[0].end_node_id == nid
+                second_in = ducts[1].end_node_id == nid
+                if first_in == second_in:
+                    first_in = (ducts[0].id or 0) <= (ducts[1].id or 0)
+                in_ids = side_a[0] if first_in else side_b[0]
+                out_ids = side_b[0] if first_in else side_a[0]
+                sys_obj = self.systems_by_id.get(nd.system_id)
+                is_exhaust = sys_obj is not None and sys_obj.system_type == SystemType.EXHAUST
+                free_ids = out_ids if is_exhaust else in_ids
+            for sid in free_ids:
+                if sid in out:
+                    out[sid] = -out[sid]
+        return out
+
+    def flow_sign(self, segment: DuctSegment) -> int:
+        outward = self._flow_cache.get(segment.id, 1) if segment.id is not None else 1
+        sys_obj = self.systems_by_id.get(segment.system_id)
+        if sys_obj is not None and sys_obj.system_type == SystemType.EXHAUST:
+            return -outward
+        return outward
 
     # ------------------------------------------------------------ helpers
     def _raw_pts(self, seg: DuctSegment) -> tuple[Point, Point]:
@@ -799,8 +899,30 @@ class _Builder:
         axis_lo = res_s["trim"]
         axis_hi = length - res_e["trim"]
         vis = axis_hi - axis_lo
+        if vis > 1.0:
+            lay.axis_lines.append(
+                (
+                    (a[0] + u[0] * axis_lo, a[1] + u[1] * axis_lo),
+                    (a[0] + u[0] * axis_hi, a[1] + u[1] * axis_hi),
+                )
+            )
+        lay.axis_dir = u
         lay.label_len_mm = max(vis, 0.0)
         s_mid = (axis_lo + axis_hi) / 2.0
+        arrow_len = min(max(diam * 0.9, 110.0), 320.0)
+        sign_flow = self.flow_sign(seg)
+        if sign_flow != 0 and vis >= arrow_len * 3.0:
+            d = (u[0] * sign_flow, u[1] * sign_flow)
+            cx = a[0] + u[0] * s_mid
+            cy = a[1] + u[1] * s_mid
+            tip = (cx + d[0] * arrow_len * 0.5, cy + d[1] * arrow_len * 0.5)
+            back = (cx - d[0] * arrow_len * 0.5, cy - d[1] * arrow_len * 0.5)
+            w_arr = min(half * 0.7, arrow_len * 0.38)
+            lay.arrow = [
+                tip,
+                (back[0] + n[0] * w_arr, back[1] + n[1] * w_arr),
+                (back[0] - n[0] * w_arr, back[1] - n[1] * w_arr),
+            ]
         lay.label_mid = (a[0] + u[0] * s_mid, a[1] + u[1] * s_mid)
         n_up = n if n[1] < 0 else (-n[0], -n[1])
         if abs(n[1]) < 1e-6:
