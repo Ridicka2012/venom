@@ -370,7 +370,7 @@ def test_gui_radial_fan_snap_rotation_properties_and_rect_round_reducer() -> Non
     win = MainWindow()
     try:
         # 1. Verify LibraryDock has universal radial scroll fan and flat<->round reducer
-        tree = win._library_dock._tree
+        tree = win.library_dock._tree
         found_radial = False
         found_rect_round = False
         for i in range(tree.topLevelItemCount()):
@@ -386,7 +386,7 @@ def test_gui_radial_fan_snap_rotation_properties_and_rect_round_reducer() -> Non
         assert found_rect_round
 
         # 2. Draw an exhaust duct Ø200 and snap a radial scroll fan right onto its open end
-        sc = win._plan_scene
+        sc = win.scene
         sc.active_diameter_mm = 200
         sc.set_tool_mode(ToolMode.DRAW_EXHAUST)
         sc._handle_draw_click(0.0, 0.0)
@@ -409,7 +409,7 @@ def test_gui_radial_fan_snap_rotation_properties_and_rect_round_reducer() -> Non
         assert shapes == {DuctShape.ROUND, DuctShape.RECT}
 
         # 4. Inspect & edit RADIAL_FAN in PropertiesDock (rotate to 90°, flex connectors, rise H)
-        props = win._props_dock
+        props = win.props_dock
         props.set_selected_item(rf_item)
         assert not props._rf_rot_combo.isHidden()
         props._rf_rot_combo.setCurrentIndex(props._rf_rot_combo.findData(90))
@@ -423,9 +423,9 @@ def test_gui_radial_fan_snap_rotation_properties_and_rect_round_reducer() -> Non
         assert rf_item.node.flex_outlet is True
 
         # 5. Unified «Скрыть надписи» button hides node/box titles too
-        win._on_toggle_hide_all_labels(True)
+        win._hide_all_labels_btn.setChecked(True)
         assert rf_item._text.isVisible() is False
-        win._on_toggle_hide_all_labels(False)
+        win._hide_all_labels_btn.setChecked(False)
         assert rf_item._text.isVisible() is True
     finally:
         win._dirty = False
