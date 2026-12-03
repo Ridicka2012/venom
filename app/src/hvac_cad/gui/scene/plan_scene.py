@@ -1439,7 +1439,7 @@ class PlanScene(QGraphicsScene):
                 self.sync_segment_section_reducers(target)
             new_lbl = f"{rw}×{rh}"
 
-        self._invalidate_topology()
+        self.bump_topology()
         nit = self._node_items.get(node.id) if node.id is not None else None
         if nit is not None:
             nit.refresh_label()
@@ -2523,6 +2523,7 @@ class PlanScene(QGraphicsScene):
         """Размеры или поворот бокса изменились: пересчитать длины подходящих труб и перерисовать."""
         if node.id is None:
             return
+        self.bump_topology()
         for d in list(self._duct_items.values()):
             seg = d.segment
             if seg.start_node_id != node.id and seg.end_node_id != node.id:
