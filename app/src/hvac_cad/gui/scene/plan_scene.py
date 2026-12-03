@@ -2156,6 +2156,14 @@ class PlanScene(QGraphicsScene):
         if (s_xy[0] - px) * nx + (s_xy[1] - py) * ny <= 1.0:
             return _Target(x, y, error="К патрубку труба подходит снаружи: поставьте точку трассы с его стороны.")
         if not is_angle_multiple(s_xy, (px, py)):
+            # Проверяем, можно ли автоматически согнуть трассу одним коленом 90° прямо в патрубок
+            knee_xy = (px, s_xy[1]) if abs(ny) > 0.5 else (s_xy[0], py)
+            if (
+                calc_segment_length_mm(s_xy, knee_xy) >= 25.0
+                and calc_segment_length_mm(knee_xy, (px, py)) >= 25.0
+                and (knee_xy[0] - px) * nx + (knee_xy[1] - py) * ny > 1.0
+            ):
+                return _Target(px, py, box, port, True)
             return _Target(
                 x, y,
                 error="К патрубку труба подходит под углом, кратным 15°: выровняйте точку трассы.",
@@ -3070,7 +3078,8 @@ class PlanScene(QGraphicsScene):
                         self._draw_start_port = tgt.port
                         if tgt.port is not None:
                             self.status_hint.emit(
-                                f"Патрубок «{PORT_TITLES[tgt.port]}»: укажите следующую точку трассы (ПКМ — завершить)."
+                                f"Патрубок «{port_title(tgt.node, tgt.port)}»: укажите следующую точку трассы "
+                                "или кликните по существующему воздуховоду для врезки (ПКМ — завершить)."
                             )
                         else:
                             box_title = BOX_TITLES.get(tgt.node.node_type, "Оборудование")
@@ -3118,6 +3127,86 @@ class PlanScene(QGraphicsScene):
                     return
                 # --- очередной участок ---
                 start_pt = self._draw_start_point(sx, sy)
+                joined_existing_seg = False
+                # Если пользователь ведёт трубу (например, от «улитки») и кликает прямо по существующему воздуховоду —
+                # автоматически врезаем тройник на пересечении луча с этой трубой!
+                if tgt.node is None and not tgt.is_box:
+                    hit_end = self._find_segment_to_split(pos.x(), pos.y(), sys_obj.id)
+                    if hit_end is not None:
+                        d_hit, raw_split = hit_end
+                        ha, hb = d_hit.end_points()
+                        cand_xy = raw_split
+                        if abs(sx - start_pt[0]) < 1e-3 and abs(hb[0] - ha[0]) > 1.0:
+                            t_seg = (start_pt[0] - ha[0]) / (hb[0] - ha[0])
+                            if 0.02 < t_seg < 0.98:
+                                cand_xy = (start_pt[0], round(ha[1] + t_seg * (hb[1] - ha[1]), 2))
+                        elif abs(sy - start_pt[1]) < 1e-3 and abs(hb[1] - ha[1]) > 1.0:
+                            t_seg = (start_pt[1] - ha[1]) / (hb[1] - ha[1])
+                            if 0.02 < t_seg < 0.98:
+                                cand_xy = (round(ha[0] + t_seg * (hb[0] - ha[0]), 2), start_pt[1])
+                        if not self._split_blocked(d_hit, cand_xy) and self._start_link_ok(cand_xy[0], cand_xy[1]):
+                            tee_end = self._split_segment_with_tee(d_hit, cand_xy, sys_obj)
+                            tgt = _Target(cand_xy[0], cand_xy[1], tee_end, None, False)
+                            sx, sy = cand_xy
+                            start_pt = self._draw_start_point(sx, sy)
+                            joined_existing_seg = True
+
+                # Если пользователь кликнул на патрубок бокса («улитки» / установки), который смещён вбок, —
+                # автоматически доводим трассу через аккуратный отвод 90°!
+                if (
+                    tgt.is_box
+                    and tgt.node is not None
+                    and tgt.port is not None
+                    and not is_angle_multiple(start_pt, (sx, sy))
+                ):
+                    (_p_xy, (p_nx, p_ny)) = box_ports(tgt.node)[tgt.port]
+                    knee_xy = (sx, start_pt[1]) if abs(p_ny) > 0.5 else (start_pt[0], sy)
+                    elbow_fit = None
+                    if self.catalog_repo is not None:
+                        ebs = self.catalog_repo.list_fittings(FittingKind.ELBOW_90, self.active_diameter_mm)
+                        elbow_fit = ebs[0] if ebs else None
+                    knee_node = NetworkNode(
+                        system_id=sys_obj.id,
+                        node_type=NodeType.ELBOW,
+                        x_mm=knee_xy[0],
+                        y_mm=knee_xy[1],
+                        fitting_catalog_id=elbow_fit.id if elbow_fit else None,
+                    )
+                    if self.on_create_node:
+                        self.on_create_node(knee_node)
+                    self._add_node_item(knee_node, sys_obj.color_hex)
+                    seg1 = DuctSegment(
+                        system_id=sys_obj.id,
+                        start_node_id=self._draw_start_node.id or 0,
+                        end_node_id=knee_node.id or 0,
+                        diameter_mm=self.active_diameter_mm,
+                        duct_shape=self.active_duct_shape,
+                        rect_width_mm=self.active_rect_width_mm,
+                        rect_height_mm=self.active_rect_height_mm,
+                        start_port=self._draw_start_port if self._draw_start_node.node_type in BOX_NODE_TYPES else None,
+                    )
+                    seg1.length_mm = round(max(self._seg_length_mm(seg1, self._draw_start_node, knee_node), 10.0), 1)
+                    seg2 = DuctSegment(
+                        system_id=sys_obj.id,
+                        start_node_id=knee_node.id or 0,
+                        end_node_id=tgt.node.id or 0,
+                        diameter_mm=self.active_diameter_mm,
+                        duct_shape=self.active_duct_shape,
+                        rect_width_mm=self.active_rect_width_mm,
+                        rect_height_mm=self.active_rect_height_mm,
+                        end_port=tgt.port,
+                    )
+                    seg2.length_mm = round(max(self._seg_length_mm(seg2, knee_node, tgt.node), 10.0), 1)
+                    for seg_k, sn_k, en_k in ((seg1, self._draw_start_node, knee_node), (seg2, knee_node, tgt.node)):
+                        if self.on_create_segment:
+                            self.on_create_segment(seg_k)
+                        self._add_duct_item(seg_k, sn_k, en_k, sys_obj.color_hex)
+                    self._cancel_active_operation()
+                    self.status_hint.emit("Труба подключена к патрубку через автоматический отвод 90°.")
+                    self.network_changed.emit()
+                    event.accept()
+                    return
+
                 length = calc_segment_length_mm(start_pt, (sx, sy))
                 if length < 10.0:
                     event.accept()
@@ -3180,10 +3269,14 @@ class PlanScene(QGraphicsScene):
                     hint_parts.append(f"вставлен {step.inserted_elbow.name}")
                 if step.inserted_reducer:
                     hint_parts.append(f"вставлен {step.inserted_reducer.name}")
-                if tgt.is_box:
-                    # Труба дошла до оборудования: цепочка закончена, следующий клик начнёт новую трубу.
+                if tgt.is_box or joined_existing_seg:
+                    # Труба дошла до оборудования или врезалась в магистраль: цепочка закончена.
                     self._cancel_active_operation()
-                    hint_parts.append("труба подключена к оборудованию, можно начать новую")
+                    hint_parts.append(
+                        "труба подключена к магистрали через тройник"
+                        if joined_existing_seg
+                        else "труба подключена к оборудованию, можно начать новую"
+                    )
                 else:
                     if self._draw_start_node.node_type in BOX_NODE_TYPES:
                         # Для расчёта поворота на следующем узле нужна точка, где труба вышла из бокса
@@ -3312,7 +3405,10 @@ class PlanScene(QGraphicsScene):
             if term.kind == TerminalKind.DIFFUSER:
                 prefix = "Д"
             elif term.kind == TerminalKind.GRILLE:
-                prefix = "РП" if target_sys.system_type == SystemType.SUPPLY else "РВ"
+                if "зонт" in low_name:
+                    prefix = "ЗК"
+                else:
+                    prefix = "РП" if target_sys.system_type == SystemType.SUPPLY else "РВ"
             else:
                 prefix = "К"
 

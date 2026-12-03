@@ -206,6 +206,26 @@ def build_equipment_specification(
         spec_rows.append(SpecRow(str(pos_idx), name, model, mfg, "шт.", float(count)))
         pos_idx += 1
 
+    # 2а. Вытяжные зонты (относятся к разделу вытяжных устройств / решёток, а не установок)
+    umb_counts: dict[tuple[str, str, str], int] = defaultdict(int)
+    for node in project.nodes:
+        if node.node_type != NodeType.UMBRELLA:
+            continue
+        bw, bh = box_size(node)
+        w = round(bw)
+        h = round(bh)
+        inc_u = [
+            s
+            for s in project.segments
+            if s.start_node_id == node.id or s.end_node_id == node.id
+        ]
+        conn_d = max((int(s.diameter_mm) for s in inc_u), default=0)
+        model = f"ЗВ-{w}×{h}-Ø{conn_d}" if conn_d > 0 else f"ЗВ-{w}×{h}"
+        umb_counts[(f"Зонт вытяжной {w}×{h} мм", model, "По проекту")] += 1
+    for (name, model, mfg), count in sorted(umb_counts.items()):
+        spec_rows.append(SpecRow(str(pos_idx), name, model, mfg, "шт.", float(count)))
+        pos_idx += 1
+
     # 3. Silencers
     sil_counts: dict[tuple[str, str, str], int] = defaultdict(int)
     for node in project.nodes:
@@ -719,13 +739,10 @@ def build_equipment_specification(
         )
         pos_idx += 1
 
-    # 6. Ventilation units, collectors, and exhaust umbrellas
+    # 6. Ventilation units and collectors
     box_counts: dict[tuple[str, str, str], int] = defaultdict(int)
     for node in project.nodes:
-        if node.node_type not in UNIT_NODE_TYPES and node.node_type not in (
-            NodeType.COLLECTOR,
-            NodeType.UMBRELLA,
-        ):
+        if node.node_type not in UNIT_NODE_TYPES and node.node_type != NodeType.COLLECTOR:
             continue
         bw, bh = box_size(node)
         w = int(round(bw))
@@ -735,15 +752,6 @@ def build_equipment_specification(
                 f"Коллектор вентиляционный {w}×{h} мм",
                 "По расчёту",
                 "-",
-            )
-        elif node.node_type == NodeType.UMBRELLA:
-            inc = incident.get(node.id, []) if node.id is not None else []
-            conn_d = max((int(s.diameter_mm) for s, _o in inc), default=0)
-            model = f"ЗВ-{w}×{h}-Ø{conn_d}" if conn_d > 0 else f"ЗВ-{w}×{h}"
-            key = (
-                f"Зонт вытяжной {w}×{h} мм",
-                model,
-                "По проекту",
             )
         elif node.node_type == NodeType.ERV:
             eta = float(node.recovery_eff_pct or 0.0)

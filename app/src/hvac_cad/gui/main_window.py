@@ -739,7 +739,15 @@ class MainWindow(QMainWindow):
         )
         if not path_str:
             return False
-        if not path_str.endswith(PROJECT_FILE_EXTENSION):
+        low_p = path_str.lower()
+        while low_p.endswith(PROJECT_FILE_EXTENSION + PROJECT_FILE_EXTENSION):
+            path_str = path_str[: -len(PROJECT_FILE_EXTENSION)]
+            low_p = path_str.lower()
+        if not low_p.endswith(PROJECT_FILE_EXTENSION):
+            if low_p.endswith(".hvac"):
+                path_str = path_str[:-5]
+            elif low_p.endswith(".sqlite"):
+                path_str = path_str[:-7]
             path_str += PROJECT_FILE_EXTENSION
         return self._write_project_to_disk(Path(path_str))
 

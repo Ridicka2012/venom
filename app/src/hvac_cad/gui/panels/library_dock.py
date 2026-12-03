@@ -67,7 +67,7 @@ class LibraryDock(QDockWidget):
             "• Отводы 15°/30°/45°/60°/90°: можно рисовать трассу сразу под углом, кратным 15°, "
             "или перетащить отвод из «Фасонных частей» на конец либо участок трубы.\n"
             "• Дроссель-клапан, шумоглушитель, тройник, крестовину и переход перетащите прямо на участок трубы.\n"
-            "• Зонт вытяжной (600×900 мм) перетащите на свободное место плана или на конец вытяжного воздуховода.\n"
+            "• Вытяжные решётки и зонты перетащите на свободное место плана или на конец вытяжного воздуховода.\n"
             "• Установки (ПВУ, приточная) и коллектор перетащите на свободное место плана."
         )
         hint.setWordWrap(True)
@@ -150,6 +150,21 @@ class LibraryDock(QDockWidget):
             {"category": "damper", "catalog_id": 0},
         )
         cat_valve.addChild(damper_item)
+
+        # Зонт вытяжной прямоугольный (местный отсос — относится к разделу «Вытяжные решётки»)
+        umbrella_item = QTreeWidgetItem(["★ Зонт вытяжной прямоугольный (600×900 мм, местный отсос)"])
+        umbrella_item.setToolTip(
+            0,
+            "Местный вытяжной зонт над оборудованием / плитой / станком.\n"
+            "Перетащите на план или на свободный конец вытяжного воздуховода.\n"
+            "Любые размеры A×B (ширина × глубина) и расход настраиваются в панели «Свойства».",
+        )
+        umbrella_item.setData(
+            0,
+            Qt.ItemDataRole.UserRole,
+            {"category": "umbrella", "catalog_id": 0},
+        )
+        cat_exhaust_grille.addChild(umbrella_item)
 
         for term in self.catalog_repo.list_terminals():
             text = (
@@ -272,9 +287,8 @@ class LibraryDock(QDockWidget):
             item.setData(0, Qt.ItemDataRole.UserRole, payload)
             cat_fit.addChild(item)
 
-        # Установки и местные отсосы: каталог им не нужен (catalog_id = 0)
+        # Установки и коллекторы: каталог им не нужен (catalog_id = 0)
         units = (
-            ("Зонт вытяжной (600×900 мм)", {"category": "umbrella", "catalog_id": 0}),
             ("Вытяжной коллектор (300×700 мм)", {"category": "collector", "catalog_id": 0}),
             ("ПВУ (с рекуперацией)", {"category": "erv", "catalog_id": 0, "heater": False}),
             ("ПВУ с нагревателем", {"category": "erv", "catalog_id": 0, "heater": True}),

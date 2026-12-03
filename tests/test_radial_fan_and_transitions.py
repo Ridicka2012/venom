@@ -57,6 +57,10 @@ def test_radial_fan_seed_and_legacy_schema_check_migration(tmp_path: Path) -> No
     assert fan_1100w is not None
     assert fan_1100w.connection_diameter_mm == 250
 
+    # Round exhaust umbrellas ЗК-* seeded in terminals
+    round_umbrellas = [t for t in cat_repo.list_terminals() if "зонт вытяжной круглый зк-" in t.model_name.lower()]
+    assert len(round_umbrellas) >= 5
+
     # Simulate a legacy v3 project DB where network_nodes CHECK lacked 'radial_fan'
     db_file = tmp_path / "legacy_v3.hvac.sqlite"
     legacy_ddl = PROJECT_DDL.replace(", 'radial_fan'", "")
@@ -117,6 +121,54 @@ def test_radial_fan_seed_and_legacy_schema_check_migration(tmp_path: Path) -> No
     assert got.discharge_cap == DischargeCapType.DEFLECTOR
     assert got.flex_inlet is True
     assert got.flex_outlet is True
+
+    # Crucial regression check: saving a DuctSegment after network_nodes migration MUST NOT fail
+    # with 'no such table: main._network_nodes_old'!
+    seg_migrated = DuctSegment(
+        system_id=1,
+        start_node_id=1,
+        end_node_id=rf.id,
+        end_port=UnitPort.EXHAUST,
+        diameter_mm=250,
+        length_mm=3000.0,
+    )
+    repo.save_segment(seg_migrated)
+    assert seg_migrated.id is not None
+    assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
+    conn.close()
+
+    # Also verify auto-repair of an ALREADY corrupted file whose duct_segments references '_network_nodes_old'
+    broken_file = tmp_path / "broken_old_fk.hvac.sqlite"
+    b_raw = sqlite3.connect(str(broken_file))
+    broken_ddl = PROJECT_DDL.replace(
+        "REFERENCES network_nodes(id)",
+        'REFERENCES "_network_nodes_old"(id)',
+    )
+    b_raw.executescript(broken_ddl)
+    b_raw.execute("INSERT OR REPLACE INTO schema_version (version) VALUES (3)")
+    b_raw.execute("INSERT INTO vent_systems (id, code, name, system_type) VALUES (1, 'В1', 'Вытяжка', 'exhaust')")
+    b_raw.execute(
+        "INSERT INTO network_nodes (id, system_id, node_type, x_mm, y_mm, label) "
+        "VALUES (1, 1, 'open_end', 0.0, 0.0, 'В1'), (2, 1, 'radial_fan', 3000.0, 0.0, 'ВР1')"
+    )
+    b_raw.commit()
+    b_raw.close()
+
+    healed_conn = open_connection(broken_file)
+    init_project_schema(healed_conn)
+    healed_repo = ProjectRepository(healed_conn)
+    s_new = DuctSegment(
+        system_id=1,
+        start_node_id=1,
+        end_node_id=2,
+        end_port=UnitPort.EXHAUST,
+        diameter_mm=315,
+        length_mm=2500.0,
+    )
+    healed_repo.save_segment(s_new)
+    assert s_new.id is not None
+    assert healed_conn.execute("PRAGMA foreign_key_check").fetchall() == []
+    healed_conn.close()
 
 
 def test_radial_fan_vertical_upward_discharge_aero_spec_and_exports(tmp_path: Path) -> None:
@@ -368,12 +420,17 @@ def test_gui_radial_fan_snap_rotation_properties_and_rect_round_reducer() -> Non
 
     win = MainWindow()
     try:
-        # 1. Verify LibraryDock has universal radial scroll fan and flat<->round reducer
+        # 1. Verify LibraryDock has universal radial scroll fan, flat<->round reducer,
+        #    and umbrellas placed under «Вытяжные решётки» (not «Установки»)!
         tree = win.library_dock._tree
         found_radial = False
         found_rect_round = False
+        found_umbrella_in_exhaust = False
+        found_round_umbrella_in_exhaust = False
+        found_umbrella_in_units = False
         for i in range(tree.topLevelItemCount()):
             top = tree.topLevelItem(i)
+            top_title = top.text(0)
             for j in range(top.childCount()):
                 ch = top.child(j)
                 txt = ch.text(0)
@@ -381,8 +438,18 @@ def test_gui_radial_fan_snap_rotation_properties_and_rect_round_reducer() -> Non
                     found_radial = True
                 if "плоская ↔ круглая" in txt.lower():
                     found_rect_round = True
+                if top_title == "Вытяжные решётки":
+                    if "зонт вытяжной прямоугольный" in txt.lower():
+                        found_umbrella_in_exhaust = True
+                    if "зонт вытяжной круглый зк-" in txt.lower():
+                        found_round_umbrella_in_exhaust = True
+                if top_title == "Установки" and "зонт" in txt.lower():
+                    found_umbrella_in_units = True
         assert found_radial
         assert found_rect_round
+        assert found_umbrella_in_exhaust
+        assert found_round_umbrella_in_exhaust
+        assert not found_umbrella_in_units
 
         # 2. Build an exhaust duct Ø200 and snap a radial scroll fan right onto its open end
         sc = win.scene

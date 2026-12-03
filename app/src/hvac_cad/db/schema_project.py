@@ -199,17 +199,19 @@ def init_project_schema(conn: sqlite3.Connection) -> None:
         if col_name not in cols:
             conn.execute(f"ALTER TABLE network_nodes ADD COLUMN {col_name} {col_ddl}")
 
-    # Если в существующем .hvacproj на таблице network_nodes стоял старый CHECK без 'radial_fan',
+    # Если в существующем проекте на таблице network_nodes стоял старый CHECK без 'radial_fan',
     # обновляем таблицу с сохранением всех ID и связей.
+    # ВАЖНО: PRAGMA legacy_alter_table = ON обязателен, чтобы SQLite 3.26+ при RENAME
+    # не переписал FOREIGN KEY в duct_segments на '_network_nodes_old'!
     tbl_sql_row = conn.execute(
         "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'network_nodes'"
     ).fetchone()
     tbl_sql = str(tbl_sql_row[0] or "") if tbl_sql_row else ""
     if "CHECK" in tbl_sql.upper() and "radial_fan" not in tbl_sql:
         cur_cols = [str(r[1]) for r in conn.execute("PRAGMA table_info(network_nodes)").fetchall()]
-        col_list = ", ".join(cur_cols)
         conn.commit()
         conn.execute("PRAGMA foreign_keys = OFF")
+        conn.execute("PRAGMA legacy_alter_table = ON")
         try:
             conn.execute("ALTER TABLE network_nodes RENAME TO _network_nodes_old")
             conn.executescript(PROJECT_DDL)
@@ -222,8 +224,34 @@ def init_project_schema(conn: sqlite3.Connection) -> None:
             conn.execute("DROP TABLE _network_nodes_old")
             conn.commit()
         finally:
+            conn.execute("PRAGMA legacy_alter_table = OFF")
             conn.execute("PRAGMA foreign_keys = ON")
-            _ = col_list
+
+    # Автоматическое лечение уже открытых ранее файлов проекта, где SQLite успел переписать
+    # внешний ключ duct_segments на несуществующую таблицу '_network_nodes_old':
+    seg_sql_row = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'duct_segments'"
+    ).fetchone()
+    seg_sql = str(seg_sql_row[0] or "") if seg_sql_row else ""
+    if "_network_nodes_old" in seg_sql:
+        cur_seg_cols = [str(r[1]) for r in conn.execute("PRAGMA table_info(duct_segments)").fetchall()]
+        conn.commit()
+        conn.execute("PRAGMA foreign_keys = OFF")
+        conn.execute("PRAGMA legacy_alter_table = ON")
+        try:
+            conn.execute("ALTER TABLE duct_segments RENAME TO _duct_segments_broken")
+            conn.executescript(PROJECT_DDL)
+            new_seg_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(duct_segments)").fetchall()}
+            common_seg_cols = [c for c in cur_seg_cols if c in new_seg_cols]
+            sc_sql = ", ".join(common_seg_cols)
+            conn.execute(
+                f"INSERT INTO duct_segments ({sc_sql}) SELECT {sc_sql} FROM _duct_segments_broken"
+            )
+            conn.execute("DROP TABLE _duct_segments_broken")
+            conn.commit()
+        finally:
+            conn.execute("PRAGMA legacy_alter_table = OFF")
+            conn.execute("PRAGMA foreign_keys = ON")
     room_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(rooms)").fetchall()}
     if "room_type" not in room_cols:
         conn.execute(
