@@ -208,7 +208,7 @@ def test_gui_hide_all_labels_hides_node_inline_text_and_syncs_export_dialog() ->
         damper_angle_deg=25.0,
     )
     win._persist_node(n_damp)
-    it_damp = win.scene._add_node_item(n_damp)
+    it_damp = win.scene._add_node_item(n_damp, "#0066CC")
 
     win._hide_all_labels_btn.setChecked(True)
     assert win.scene.hide_all_labels is True
