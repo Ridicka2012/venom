@@ -1,0 +1,7 @@
+PySide6-Essentials>=6.6
+reportlab>=4.0
+ezdxf>=1.1
+openpyxl>=3.1
+Pillow>=10.0
+numpy>=1.26
+pypdfium2>=4.30
