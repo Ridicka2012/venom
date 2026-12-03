@@ -19,6 +19,7 @@ from hvac_cad.domain.catalog_models import (
 )
 from hvac_cad.domain.enums import (
     AirCalcMethod,
+    DischargeCapType,
     DuctRenderMode,
     DuctShape,
     FanType,
@@ -43,6 +44,7 @@ __all__ = [
     "AirCalcMethod",
     "BranchAeroResult",
     "DamperBalanceRow",
+    "DischargeCapType",
     "DuctCatalogItem",
     "DuctRenderMode",
     "DuctSegment",

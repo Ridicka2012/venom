@@ -84,7 +84,7 @@ CREATE TABLE IF NOT EXISTS network_nodes (
     node_type TEXT NOT NULL
         CHECK (node_type IN ('fan', 'junction', 'elbow', 'reducer', 'terminal', 'open_end',
                              'silencer', 'collector', 'erv', 'supply_unit',
-                             'cross', 'damper', 'umbrella')),
+                             'cross', 'damper', 'umbrella', 'radial_fan')),
     x_mm REAL NOT NULL,
     y_mm REAL NOT NULL,
     elevation_mm REAL NOT NULL DEFAULT 2800.0,
@@ -111,7 +111,21 @@ CREATE TABLE IF NOT EXISTS network_nodes (
     reducer_flat_side TEXT NOT NULL DEFAULT 'left' CHECK (reducer_flat_side IN ('left', 'right')),
     damper_angle_deg REAL NOT NULL DEFAULT 0.0
         CHECK (damper_angle_deg >= 0 AND damper_angle_deg <= 90),
-    end_elbow_90 INTEGER NOT NULL DEFAULT 1 CHECK (end_elbow_90 IN (0, 1))
+    end_elbow_90 INTEGER NOT NULL DEFAULT 1 CHECK (end_elbow_90 IN (0, 1)),
+    inlet_shape TEXT NOT NULL DEFAULT 'round' CHECK (inlet_shape IN ('round', 'rect')),
+    inlet_diameter_mm INTEGER NOT NULL DEFAULT 250 CHECK (inlet_diameter_mm > 0),
+    inlet_width_mm INTEGER NOT NULL DEFAULT 250 CHECK (inlet_width_mm >= 0),
+    inlet_height_mm INTEGER NOT NULL DEFAULT 180 CHECK (inlet_height_mm >= 0),
+    outlet_shape TEXT NOT NULL DEFAULT 'rect' CHECK (outlet_shape IN ('round', 'rect')),
+    outlet_diameter_mm INTEGER NOT NULL DEFAULT 250 CHECK (outlet_diameter_mm > 0),
+    outlet_width_mm INTEGER NOT NULL DEFAULT 250 CHECK (outlet_width_mm >= 0),
+    outlet_height_mm INTEGER NOT NULL DEFAULT 180 CHECK (outlet_height_mm >= 0),
+    vertical_rise_mm REAL NOT NULL DEFAULT 3000.0 CHECK (vertical_rise_mm >= 0),
+    stack_diameter_mm INTEGER NOT NULL DEFAULT 250 CHECK (stack_diameter_mm > 0),
+    discharge_cap TEXT NOT NULL DEFAULT 'umbrella'
+        CHECK (discharge_cap IN ('umbrella', 'deflector', 'torch', 'elbow_out')),
+    flex_inlet INTEGER NOT NULL DEFAULT 1 CHECK (flex_inlet IN (0, 1)),
+    flex_outlet INTEGER NOT NULL DEFAULT 1 CHECK (flex_outlet IN (0, 1))
 );
 CREATE INDEX IF NOT EXISTS idx_network_nodes_system
     ON network_nodes (system_id);
@@ -166,6 +180,50 @@ def init_project_schema(conn: sqlite3.Connection) -> None:
             "ALTER TABLE network_nodes ADD COLUMN end_elbow_90 INTEGER NOT NULL DEFAULT 1 "
             "CHECK (end_elbow_90 IN (0, 1))"
         )
+    _radial_node_alters: tuple[tuple[str, str], ...] = (
+        ("inlet_shape", "TEXT NOT NULL DEFAULT 'round'"),
+        ("inlet_diameter_mm", "INTEGER NOT NULL DEFAULT 250"),
+        ("inlet_width_mm", "INTEGER NOT NULL DEFAULT 250"),
+        ("inlet_height_mm", "INTEGER NOT NULL DEFAULT 180"),
+        ("outlet_shape", "TEXT NOT NULL DEFAULT 'rect'"),
+        ("outlet_diameter_mm", "INTEGER NOT NULL DEFAULT 250"),
+        ("outlet_width_mm", "INTEGER NOT NULL DEFAULT 250"),
+        ("outlet_height_mm", "INTEGER NOT NULL DEFAULT 180"),
+        ("vertical_rise_mm", "REAL NOT NULL DEFAULT 3000.0"),
+        ("stack_diameter_mm", "INTEGER NOT NULL DEFAULT 250"),
+        ("discharge_cap", "TEXT NOT NULL DEFAULT 'umbrella'"),
+        ("flex_inlet", "INTEGER NOT NULL DEFAULT 1"),
+        ("flex_outlet", "INTEGER NOT NULL DEFAULT 1"),
+    )
+    for col_name, col_ddl in _radial_node_alters:
+        if col_name not in cols:
+            conn.execute(f"ALTER TABLE network_nodes ADD COLUMN {col_name} {col_ddl}")
+
+    # Если в существующем .hvacproj на таблице network_nodes стоял старый CHECK без 'radial_fan',
+    # обновляем таблицу с сохранением всех ID и связей.
+    tbl_sql_row = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'network_nodes'"
+    ).fetchone()
+    tbl_sql = str(tbl_sql_row[0] or "") if tbl_sql_row else ""
+    if "CHECK" in tbl_sql.upper() and "radial_fan" not in tbl_sql:
+        cur_cols = [str(r[1]) for r in conn.execute("PRAGMA table_info(network_nodes)").fetchall()]
+        col_list = ", ".join(cur_cols)
+        conn.commit()
+        conn.execute("PRAGMA foreign_keys = OFF")
+        try:
+            conn.execute("ALTER TABLE network_nodes RENAME TO _network_nodes_old")
+            conn.executescript(PROJECT_DDL)
+            new_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(network_nodes)").fetchall()}
+            common_cols = [c for c in cur_cols if c in new_cols]
+            c_sql = ", ".join(common_cols)
+            conn.execute(
+                f"INSERT INTO network_nodes ({c_sql}) SELECT {c_sql} FROM _network_nodes_old"
+            )
+            conn.execute("DROP TABLE _network_nodes_old")
+            conn.commit()
+        finally:
+            conn.execute("PRAGMA foreign_keys = ON")
+            _ = col_list
     room_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(rooms)").fetchall()}
     if "room_type" not in room_cols:
         conn.execute(

@@ -33,7 +33,9 @@ from hvac_cad.domain.arktos_data import (
 )
 from hvac_cad.domain.duct_kinds import is_flexible_segment, roughness_for
 from hvac_cad.domain.enums import (
+    DischargeCapType,
     DuctShape,
+    FanType,
     HeaterType,
     NodeType,
     ReducerFlatSide,
@@ -46,8 +48,10 @@ from hvac_cad.domain.project_models import (
     DEFAULT_RECOVERY_EFF_PCT,
     DEFAULT_UMBRELLA_ZETA,
     DEFAULT_UNIT_LOSS_PA,
+    DISCHARGE_CAP_TITLES,
     DuctSegment,
     NetworkNode,
+    default_radial_flange_for_diameter,
 )
 from hvac_cad.gui.scene.box_geometry import BOX_TITLES
 from hvac_cad.gui.scene.items import DuctGraphicsItem, NodeGraphicsItem
@@ -900,6 +904,80 @@ class PropertiesDock(QDockWidget):
             "Потеря давления нагревателя. При включённой галочке прибавляется\n"
             "к потере давления установки в приточной системе."
         )
+        # Поля радиального вытяжного вентилятора («улитки» с выбросом вверх ↑)
+        self._rf_catalog_combo = QComboBox()
+        self._rf_catalog_combo.addItem("— Вручную (без привязки к каталогу) —", 0)
+        self._rf_catalog_combo.currentIndexChanged.connect(self._on_radial_catalog_changed)
+
+        self._rf_rot_combo = QComboBox()
+        self._rf_rot_combo.addItem("0° (всас слева → выброс ↑ справа)", 0)
+        self._rf_rot_combo.addItem("90° (всас сверху → выброс ↑ снизу)", 90)
+        self._rf_rot_combo.addItem("180° (всас справа → выброс ↑ слева)", 180)
+        self._rf_rot_combo.addItem("270° (всас снизу → выброс ↑ сверху)", 270)
+
+        self._rf_in_shape_combo = QComboBox()
+        self._rf_in_shape_combo.addItem("Круглый патрубок (ØD)", DuctShape.ROUND.value)
+        self._rf_in_shape_combo.addItem("Плоский / прямоугольный (A × B)", DuctShape.RECT.value)
+        self._rf_in_shape_combo.currentIndexChanged.connect(self._on_radial_shape_ui_changed)
+        self._rf_in_diam_combo = QComboBox()
+        for d in STANDARD_ROUND_DIAMETERS_MM:
+            self._rf_in_diam_combo.addItem(f"Ø{d} мм", int(d))
+        self._rf_in_w_spin = QDoubleSpinBox()
+        self._rf_in_w_spin.setRange(80.0, 2500.0)
+        self._rf_in_w_spin.setDecimals(0)
+        self._rf_in_w_spin.setSingleStep(10.0)
+        self._rf_in_w_spin.setSuffix(" мм")
+        self._rf_in_h_spin = QDoubleSpinBox()
+        self._rf_in_h_spin.setRange(60.0, 2000.0)
+        self._rf_in_h_spin.setDecimals(0)
+        self._rf_in_h_spin.setSingleStep(10.0)
+        self._rf_in_h_spin.setSuffix(" мм")
+
+        self._rf_out_shape_combo = QComboBox()
+        self._rf_out_shape_combo.addItem("Плоский фланец улитки (A × B)", DuctShape.RECT.value)
+        self._rf_out_shape_combo.addItem("Круглый патрубок (ØD)", DuctShape.ROUND.value)
+        self._rf_out_shape_combo.currentIndexChanged.connect(self._on_radial_shape_ui_changed)
+        self._rf_out_diam_combo = QComboBox()
+        for d in STANDARD_ROUND_DIAMETERS_MM:
+            self._rf_out_diam_combo.addItem(f"Ø{d} мм", int(d))
+        self._rf_out_w_spin = QDoubleSpinBox()
+        self._rf_out_w_spin.setRange(80.0, 2500.0)
+        self._rf_out_w_spin.setDecimals(0)
+        self._rf_out_w_spin.setSingleStep(10.0)
+        self._rf_out_w_spin.setSuffix(" мм")
+        self._rf_out_h_spin = QDoubleSpinBox()
+        self._rf_out_h_spin.setRange(60.0, 2000.0)
+        self._rf_out_h_spin.setDecimals(0)
+        self._rf_out_h_spin.setSingleStep(10.0)
+        self._rf_out_h_spin.setSuffix(" мм")
+
+        self._rf_rise_spin = QDoubleSpinBox()
+        self._rf_rise_spin.setRange(0.0, 50000.0)
+        self._rf_rise_spin.setDecimals(0)
+        self._rf_rise_spin.setSingleStep(250.0)
+        self._rf_rise_spin.setSuffix(" мм")
+        self._rf_rise_spin.setToolTip(
+            "Высота вертикального участка выброса наверх (стояка H).\n"
+            "Автоматически учитывается в аэродинамике и в спецификации воздуховодов."
+        )
+        self._rf_stack_diam_combo = QComboBox()
+        for d in STANDARD_ROUND_DIAMETERS_MM:
+            self._rf_stack_diam_combo.addItem(f"Ø{d} мм", int(d))
+        self._rf_stack_diam_combo.setToolTip(
+            "Диаметр круглой вертикальной трубы стояка выброса вверх.\n"
+            "Переход с плоского фланца улитки (A×B → ØD) добавляется автоматически."
+        )
+        self._rf_cap_combo = QComboBox()
+        for cap_t in (
+            DischargeCapType.CAP_UMBRELLA,
+            DischargeCapType.DEFLECTOR,
+            DischargeCapType.ELBOW_OUT,
+            DischargeCapType.TORCH,
+        ):
+            self._rf_cap_combo.addItem(DISCHARGE_CAP_TITLES[cap_t], cap_t.value)
+
+        self._rf_flex_in_chk = QCheckBox("Включить в спецификацию (на всасе)")
+        self._rf_flex_out_chk = QCheckBox("Включить в спецификацию (на выбросе)")
         self._form.addRow("Форма сечения:", self._shape_combo)
         self._form.addRow("Диаметр:", self._diam_combo)
         self._form.addRow("Типоразмер A×B:", self._rect_preset_combo)
@@ -930,6 +1008,21 @@ class PropertiesDock(QDockWidget):
         self._form.addRow("Мощность нагревателя:", self._heater_power_spin)
         self._form.addRow("", self._btn_calc_heater)
         self._form.addRow("Потеря давления нагревателя:", self._heater_loss_spin)
+        self._form.addRow("Модель улитки:", self._rf_catalog_combo)
+        self._form.addRow("Поворот на плане:", self._rf_rot_combo)
+        self._form.addRow("Форма всаса:", self._rf_in_shape_combo)
+        self._form.addRow("Диаметр всаса:", self._rf_in_diam_combo)
+        self._form.addRow("Всас A (ширина):", self._rf_in_w_spin)
+        self._form.addRow("Всас B (высота):", self._rf_in_h_spin)
+        self._form.addRow("Форма выброса ↑:", self._rf_out_shape_combo)
+        self._form.addRow("Диаметр выброса ↑:", self._rf_out_diam_combo)
+        self._form.addRow("Фланец выброса A:", self._rf_out_w_spin)
+        self._form.addRow("Фланец выброса B:", self._rf_out_h_spin)
+        self._form.addRow("Подъём вверх H:", self._rf_rise_spin)
+        self._form.addRow("Круглая труба стояка:", self._rf_stack_diam_combo)
+        self._form.addRow("Оголовок стояка:", self._rf_cap_combo)
+        self._form.addRow("Гибкая вставка (всас):", self._rf_flex_in_chk)
+        self._form.addRow("Гибкая вставка (выброс):", self._rf_flex_out_chk)
         self._form.addRow(self._sil_info)
         self._form.addRow(self._red_info)
         self._form.addRow(self._fitting_info)
@@ -946,6 +1039,7 @@ class PropertiesDock(QDockWidget):
         self._fitting_info.setVisible(False)
         self._preview_widget.setVisible(False)
         self._set_box_fields_visible(False, False, False)
+        self._set_radial_fan_fields_visible(False)
         self._set_reducer_fields_visible(False)
         self._set_elbow_damper_fields_visible(False, False)
         self._show_row(self._transit_flow_label, False)
@@ -1119,6 +1213,151 @@ class PropertiesDock(QDockWidget):
         self._update_side_row()
         self._red_info.setVisible(vis)
 
+    def _set_radial_fan_fields_visible(
+        self,
+        vis: bool,
+        has_plan_discharge: bool = False,
+    ) -> None:
+        self._radial_has_plan_discharge = has_plan_discharge
+        for w in (
+            self._rf_catalog_combo,
+            self._rf_rot_combo,
+            self._rf_in_shape_combo,
+            self._rf_out_shape_combo,
+            self._rf_rise_spin,
+            self._rf_flex_in_chk,
+            self._rf_flex_out_chk,
+        ):
+            self._show_row(w, vis)
+        self._show_row(self._rf_stack_diam_combo, vis and not has_plan_discharge)
+        self._show_row(self._rf_cap_combo, vis and not has_plan_discharge)
+        if not vis:
+            for w in (
+                self._rf_in_diam_combo,
+                self._rf_in_w_spin,
+                self._rf_in_h_spin,
+                self._rf_out_diam_combo,
+                self._rf_out_w_spin,
+                self._rf_out_h_spin,
+            ):
+                self._show_row(w, False)
+        else:
+            self._on_radial_shape_ui_changed()
+
+    def _on_radial_shape_ui_changed(self) -> None:
+        if not isinstance(self._current_item, NodeGraphicsItem):
+            return
+        if self._current_item.node.node_type != NodeType.RADIAL_FAN:
+            return
+        in_rect = self._rf_in_shape_combo.currentData() == DuctShape.RECT.value
+        self._show_row(self._rf_in_diam_combo, not in_rect)
+        self._show_row(self._rf_in_w_spin, in_rect)
+        self._show_row(self._rf_in_h_spin, in_rect)
+
+        out_rect = self._rf_out_shape_combo.currentData() == DuctShape.RECT.value
+        self._show_row(self._rf_out_diam_combo, not out_rect)
+        self._show_row(self._rf_out_w_spin, out_rect)
+        self._show_row(self._rf_out_h_spin, out_rect)
+
+    def _refresh_radial_catalog_choices(self, item: NodeGraphicsItem, selected_id: int | None) -> None:
+        sc = item.scene()
+        cat = getattr(sc, "catalog_repo", None) if sc is not None else None
+        self._rf_catalog_combo.blockSignals(True)
+        self._rf_catalog_combo.clear()
+        self._rf_catalog_combo.addItem("— Вручную (без привязки к каталогу) —", 0)
+        if cat is not None:
+            for f in cat.list_fans():
+                if f.fan_type == FanType.RADIAL and f.id is not None:
+                    self._rf_catalog_combo.addItem(
+                        f"{f.model_name} | Ø{f.connection_diameter_mm} | {f.power_w:.0f} Вт",
+                        int(f.id),
+                    )
+        idx = self._rf_catalog_combo.findData(int(selected_id) if selected_id else 0)
+        self._rf_catalog_combo.setCurrentIndex(idx if idx >= 0 else 0)
+        self._rf_catalog_combo.blockSignals(False)
+
+    def _on_radial_catalog_changed(self) -> None:
+        if not isinstance(self._current_item, NodeGraphicsItem):
+            return
+        if self._current_item.node.node_type != NodeType.RADIAL_FAN:
+            return
+        sc = self._current_item.scene()
+        cat = getattr(sc, "catalog_repo", None) if sc is not None else None
+        fid = int(self._rf_catalog_combo.currentData() or 0)
+        if cat is None or fid <= 0:
+            return
+        fan = cat.get_fan(fid)
+        if fan is None:
+            return
+        d_in = max(100, int(fan.connection_diameter_mm))
+        fw, fh = default_radial_flange_for_diameter(d_in)
+        self._rf_in_shape_combo.setCurrentIndex(
+            max(0, self._rf_in_shape_combo.findData(DuctShape.ROUND.value))
+        )
+        i_d = self._rf_in_diam_combo.findData(d_in)
+        if i_d >= 0:
+            self._rf_in_diam_combo.setCurrentIndex(i_d)
+        self._rf_out_shape_combo.setCurrentIndex(
+            max(0, self._rf_out_shape_combo.findData(DuctShape.RECT.value))
+        )
+        self._rf_out_w_spin.setValue(float(fw))
+        self._rf_out_h_spin.setValue(float(fh))
+        i_st = self._rf_stack_diam_combo.findData(d_in)
+        if i_st >= 0:
+            self._rf_stack_diam_combo.setCurrentIndex(i_st)
+        if fan.nominal_flow_m3h > 0:
+            self._node_flow_spin.setValue(float(fan.nominal_flow_m3h))
+
+    def _radial_fan_summary_text(self, item: NodeGraphicsItem) -> str:
+        node = item.node
+        sc = item.scene()
+        cat = getattr(sc, "catalog_repo", None) if sc is not None else None
+        inc = sc.incident_ducts(node.id) if (sc and hasattr(sc, "incident_ducts")) else []
+        dis_segs = [
+            it.segment
+            for it in inc
+            if (it.segment.start_port if it.segment.start_node_id == node.id else it.segment.end_port)
+            == UnitPort.DISCHARGE
+        ]
+        in_segs = [
+            it.segment
+            for it in inc
+            if (it.segment.start_port if it.segment.start_node_id == node.id else it.segment.end_port)
+            != UnitPort.DISCHARGE
+        ]
+        lines: list[str] = ["Тип: центробежный радиальный вентилятор («улитка», выброс вверх ↑)"]
+        if node.fan_catalog_id and cat is not None:
+            f = cat.get_fan(node.fan_catalog_id)
+            if f is not None:
+                lines.append(
+                    f"Каталог: {f.model_name} (N = {f.power_w:.0f} Вт, "
+                    f"L = {f.min_flow_m3h:.0f}…{f.max_flow_m3h:.0f} м³/ч, P ≤ {f.max_pressure_pa:.0f} Па)"
+                )
+        lines.append(f"Патрубок всаса: {node.inlet_section_label}")
+        if len(in_segs) == 1 and in_segs[0].section_signature != node.inlet_section_signature:
+            lines.append(f"  ↳ Переход на всасе: {in_segs[0].section_label} → {node.inlet_section_label} (авто)")
+        lines.append(f"Нагнетательный патрубок вверх ↑: {node.outlet_section_label}")
+        if not dis_segs:
+            d_st = int(node.stack_diameter_mm)
+            if node.outlet_section_signature != ("round", d_st, 0):
+                lines.append(
+                    f"  ↳ Переход на выбросе: {node.outlet_section_label} → круглая труба Ø{d_st} (авто)"
+                )
+            lines.append(
+                f"Вертикальный стояк выброса: Ø{d_st} мм, H = {node.vertical_rise_mm / 1000.0:g} м, "
+                f"{DISCHARGE_CAP_TITLES.get(node.discharge_cap, '')}"
+            )
+        else:
+            s_out = dis_segs[0]
+            if node.outlet_section_signature != s_out.section_signature:
+                lines.append(
+                    f"  ↳ Переход на выбросе: {node.outlet_section_label} → {s_out.section_label} (авто)"
+                )
+            lines.append(
+                f"Подъём H = {node.vertical_rise_mm / 1000.0:g} м + отвод 90° в горизонтальную трассу ({s_out.section_label})"
+            )
+        return "\n".join(lines)
+
     def _set_elbow_damper_fields_visible(self, is_elbow: bool, is_damper: bool) -> None:
         self._show_row(self._elbow_angle_combo, is_elbow)
         self._show_row(self._damper_angle_spin, is_damper)
@@ -1213,6 +1452,7 @@ class PropertiesDock(QDockWidget):
             self._show_row(self._transit_flow_label, False)
             self._show_row(self._end_elbow_chk, False)
             self._set_box_fields_visible(False, False, False)
+            self._set_radial_fan_fields_visible(False)
             self._set_reducer_fields_visible(False)
             self._set_elbow_damper_fields_visible(False, False)
             self._sil_info.setVisible(False)
@@ -1251,6 +1491,7 @@ class PropertiesDock(QDockWidget):
             is_box = bool(node.is_box)
             is_collector = node.node_type == NodeType.COLLECTOR
             is_umbrella = node.node_type == NodeType.UMBRELLA
+            is_radial_fan = node.node_type == NodeType.RADIAL_FAN
             is_unit = node.node_type in (NodeType.ERV, NodeType.SUPPLY_UNIT)
             is_erv = node.node_type == NodeType.ERV
             # Анализ фасонных узлов (отвод, тройник, крестовина)
@@ -1287,7 +1528,7 @@ class PropertiesDock(QDockWidget):
             else:
                 self._header.setText(f"Узел сети ({node.node_type.value}) #{node.id or '-'}")
             self._set_duct_fields_visible(False)
-            is_fan = node.node_type == NodeType.FAN
+            is_fan = node.node_type in (NodeType.FAN, NodeType.RADIAL_FAN)
             is_equip_capacity = is_unit or is_fan
             root_ids = sc._current_root_ids() if (sc and hasattr(sc, "_current_root_ids")) else set()
             is_outdoor_port_end = any(
@@ -1339,8 +1580,53 @@ class PropertiesDock(QDockWidget):
                 self._end_elbow_chk.setChecked(bool(getattr(node, "end_elbow_90", True)))
 
             self._set_box_fields_visible(is_box, is_collector or is_umbrella, is_unit, is_erv=is_erv)
+            has_plan_dis = is_radial_fan and any(
+                (it.segment.start_port if it.segment.start_node_id == node.id else it.segment.end_port)
+                == UnitPort.DISCHARGE
+                for it in incident_ducts
+            )
+            self._set_radial_fan_fields_visible(is_radial_fan, has_plan_discharge=has_plan_dis)
             self._node_label_edit.setText(node.label)
             self._node_flow_spin.setValue(node.flow_m3h)
+            if is_radial_fan:
+                self._refresh_radial_catalog_choices(item, node.fan_catalog_id)
+                q_rot = (int(round(node.rotation_deg / 90.0)) % 4) * 90
+                r_idx = self._rf_rot_combo.findData(q_rot)
+                self._rf_rot_combo.setCurrentIndex(max(0, r_idx))
+
+                self._rf_in_shape_combo.blockSignals(True)
+                self._rf_in_shape_combo.setCurrentIndex(
+                    max(0, self._rf_in_shape_combo.findData(node.inlet_shape.value))
+                )
+                self._rf_in_shape_combo.blockSignals(False)
+                in_d_idx = self._rf_in_diam_combo.findData(int(node.inlet_diameter_mm))
+                if in_d_idx >= 0:
+                    self._rf_in_diam_combo.setCurrentIndex(in_d_idx)
+                self._rf_in_w_spin.setValue(float(node.inlet_width_mm))
+                self._rf_in_h_spin.setValue(float(node.inlet_height_mm))
+
+                self._rf_out_shape_combo.blockSignals(True)
+                self._rf_out_shape_combo.setCurrentIndex(
+                    max(0, self._rf_out_shape_combo.findData(node.outlet_shape.value))
+                )
+                self._rf_out_shape_combo.blockSignals(False)
+                out_d_idx = self._rf_out_diam_combo.findData(int(node.outlet_diameter_mm))
+                if out_d_idx >= 0:
+                    self._rf_out_diam_combo.setCurrentIndex(out_d_idx)
+                self._rf_out_w_spin.setValue(float(node.outlet_width_mm))
+                self._rf_out_h_spin.setValue(float(node.outlet_height_mm))
+                self._on_radial_shape_ui_changed()
+
+                self._rf_rise_spin.setValue(float(node.vertical_rise_mm))
+                st_idx = self._rf_stack_diam_combo.findData(int(node.stack_diameter_mm))
+                if st_idx >= 0:
+                    self._rf_stack_diam_combo.setCurrentIndex(st_idx)
+                cap_idx = self._rf_cap_combo.findData(node.discharge_cap.value)
+                self._rf_cap_combo.setCurrentIndex(max(0, cap_idx))
+                self._rf_flex_in_chk.setChecked(bool(node.flex_inlet))
+                self._rf_flex_out_chk.setChecked(bool(node.flex_outlet))
+                self._fitting_info.setText(self._radial_fan_summary_text(item))
+                self._fitting_info.setVisible(True)
             if node.node_type == NodeType.TERMINAL:
                 t_info = sc.terminal_item(node) if (sc and hasattr(sc, "terminal_item")) else None
                 if t_info is not None:
@@ -1480,6 +1766,7 @@ class PropertiesDock(QDockWidget):
             self._btn_apply.setVisible(True)
         else:
             self._header.setText("Ничего не выбрано")
+            self._set_radial_fan_fields_visible(False)
             self._set_reducer_fields_visible(False)
             self._set_elbow_damper_fields_visible(False, False)
             self._show_row(self._transit_flow_label, False)
@@ -1650,6 +1937,32 @@ class PropertiesDock(QDockWidget):
                     node.heater_type = htype
                 node.heater_power_kw = float(self._heater_power_spin.value())
                 node.heater_loss_pa = float(self._heater_loss_spin.value())
+            if node.node_type == NodeType.RADIAL_FAN:
+                raw_fid = int(self._rf_catalog_combo.currentData() or 0)
+                node.fan_catalog_id = raw_fid if raw_fid > 0 else None
+                new_rot = float(self._rf_rot_combo.currentData() or 0)
+                if abs(new_rot - float(node.rotation_deg)) > 0.1:
+                    size_changed = True
+                node.rotation_deg = new_rot
+                node.inlet_shape = DuctShape(str(self._rf_in_shape_combo.currentData() or DuctShape.ROUND.value))
+                node.inlet_diameter_mm = int(self._rf_in_diam_combo.currentData() or node.inlet_diameter_mm)
+                node.inlet_width_mm = int(round(self._rf_in_w_spin.value()))
+                node.inlet_height_mm = int(round(self._rf_in_h_spin.value()))
+                node.outlet_shape = DuctShape(str(self._rf_out_shape_combo.currentData() or DuctShape.RECT.value))
+                node.outlet_diameter_mm = int(self._rf_out_diam_combo.currentData() or node.outlet_diameter_mm)
+                node.outlet_width_mm = int(round(self._rf_out_w_spin.value()))
+                node.outlet_height_mm = int(round(self._rf_out_h_spin.value()))
+                node.vertical_rise_mm = float(self._rf_rise_spin.value())
+                if not self._rf_stack_diam_combo.isHidden():
+                    node.stack_diameter_mm = int(self._rf_stack_diam_combo.currentData() or node.stack_diameter_mm)
+                if not self._rf_cap_combo.isHidden():
+                    node.discharge_cap = DischargeCapType(
+                        str(self._rf_cap_combo.currentData() or DischargeCapType.CAP_UMBRELLA.value)
+                    )
+                node.flex_inlet = bool(self._rf_flex_in_chk.isChecked())
+                node.flex_outlet = bool(self._rf_flex_out_chk.isChecked())
+                self._fitting_info.setText(self._radial_fan_summary_text(item))
+                self._fitting_info.setVisible(True)
             item.refresh_label()
             if self._on_save_node:
                 self._on_save_node(node)

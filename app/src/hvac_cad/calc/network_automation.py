@@ -636,7 +636,11 @@ def build_systems_schedule(
         # Equipment / fan identification
         unit_node = next((n for n in sys_nodes if n.node_type in UNIT_NODE_TYPES), None)
         fan_node = next(
-            (n for n in sys_nodes if n.node_type == NodeType.FAN and n.system_id == sys_obj.id),
+            (
+                n
+                for n in sys_nodes
+                if n.node_type in (NodeType.FAN, NodeType.RADIAL_FAN) and n.system_id == sys_obj.id
+            ),
             None,
         )
         fan_cat: FanCatalogItem | None = None
@@ -650,6 +654,14 @@ def build_systems_schedule(
         if unit_node is not None:
             u_kind = "ПВУ с рекуперацией" if unit_node.node_type == NodeType.ERV else "Приточная установка"
             equip_name = f"{u_kind} {unit_node.label}".strip()
+        elif fan_node is not None and fan_node.node_type == NodeType.RADIAL_FAN:
+            if fan_cat is not None:
+                equip_name = f"Вентилятор радиальный {fan_cat.model_name}"
+            else:
+                equip_name = (
+                    f"Вентилятор радиальный (улитка) {fan_node.label or sys_obj.code} "
+                    f"({fan_node.inlet_section_label}→↑{fan_node.outlet_section_label})"
+                )
         elif fan_cat is not None:
             equip_name = f"Вентилятор {fan_cat.model_name}"
         elif fan_node is not None:

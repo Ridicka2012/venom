@@ -4,6 +4,7 @@ import sqlite3
 from hvac_cad.db.connection import transaction
 from hvac_cad.domain.enums import (
     AirCalcMethod,
+    DischargeCapType,
     DuctRenderMode,
     DuctShape,
     HeaterType,
@@ -54,6 +55,19 @@ _NODE_COLUMNS: tuple[str, ...] = (
     "reducer_flat_side",
     "damper_angle_deg",
     "end_elbow_90",
+    "inlet_shape",
+    "inlet_diameter_mm",
+    "inlet_width_mm",
+    "inlet_height_mm",
+    "outlet_shape",
+    "outlet_diameter_mm",
+    "outlet_width_mm",
+    "outlet_height_mm",
+    "vertical_rise_mm",
+    "stack_diameter_mm",
+    "discharge_cap",
+    "flex_inlet",
+    "flex_outlet",
 )
 _NODE_INSERT_SQL = (
     "INSERT INTO network_nodes ("
@@ -127,6 +141,19 @@ def _node_values(node: NetworkNode) -> tuple:
         _enum_value(node.reducer_flat_side),
         node.damper_angle_deg,
         1 if node.end_elbow_90 else 0,
+        _enum_value(node.inlet_shape),
+        max(50, int(node.inlet_diameter_mm)),
+        max(0, int(node.inlet_width_mm)),
+        max(0, int(node.inlet_height_mm)),
+        _enum_value(node.outlet_shape),
+        max(50, int(node.outlet_diameter_mm)),
+        max(0, int(node.outlet_width_mm)),
+        max(0, int(node.outlet_height_mm)),
+        max(0.0, float(node.vertical_rise_mm)),
+        max(50, int(node.stack_diameter_mm)),
+        _enum_value(node.discharge_cap),
+        1 if node.flex_inlet else 0,
+        1 if node.flex_outlet else 0,
     )
 def _segment_values(seg: DuctSegment) -> tuple:
     is_rect = seg.is_rect
@@ -488,6 +515,22 @@ class ProjectRepository:
         )
     @staticmethod
     def _row_to_node(r: sqlite3.Row) -> NetworkNode:
+        rkeys = r.keys()
+        raw_in_shape = r["inlet_shape"] if "inlet_shape" in rkeys else "round"
+        raw_out_shape = r["outlet_shape"] if "outlet_shape" in rkeys else "rect"
+        raw_cap = r["discharge_cap"] if "discharge_cap" in rkeys else "umbrella"
+        try:
+            in_shape = DuctShape(str(raw_in_shape))
+        except ValueError:
+            in_shape = DuctShape.ROUND
+        try:
+            out_shape = DuctShape(str(raw_out_shape))
+        except ValueError:
+            out_shape = DuctShape.RECT
+        try:
+            cap = DischargeCapType(str(raw_cap))
+        except ValueError:
+            cap = DischargeCapType.CAP_UMBRELLA
         return NetworkNode(
             id=r["id"],
             system_id=r["system_id"],
@@ -516,7 +559,20 @@ class ProjectRepository:
             reducer_type=ReducerType(r["reducer_type"]),
             reducer_flat_side=ReducerFlatSide(r["reducer_flat_side"]),
             damper_angle_deg=r["damper_angle_deg"],
-            end_elbow_90=bool(r["end_elbow_90"]) if "end_elbow_90" in r.keys() else True,
+            end_elbow_90=bool(r["end_elbow_90"]) if "end_elbow_90" in rkeys else True,
+            inlet_shape=in_shape,
+            inlet_diameter_mm=int(r["inlet_diameter_mm"]) if "inlet_diameter_mm" in rkeys else 250,
+            inlet_width_mm=int(r["inlet_width_mm"]) if "inlet_width_mm" in rkeys else 250,
+            inlet_height_mm=int(r["inlet_height_mm"]) if "inlet_height_mm" in rkeys else 180,
+            outlet_shape=out_shape,
+            outlet_diameter_mm=int(r["outlet_diameter_mm"]) if "outlet_diameter_mm" in rkeys else 250,
+            outlet_width_mm=int(r["outlet_width_mm"]) if "outlet_width_mm" in rkeys else 250,
+            outlet_height_mm=int(r["outlet_height_mm"]) if "outlet_height_mm" in rkeys else 180,
+            vertical_rise_mm=float(r["vertical_rise_mm"]) if "vertical_rise_mm" in rkeys else 3000.0,
+            stack_diameter_mm=int(r["stack_diameter_mm"]) if "stack_diameter_mm" in rkeys else 250,
+            discharge_cap=cap,
+            flex_inlet=bool(r["flex_inlet"]) if "flex_inlet" in rkeys else True,
+            flex_outlet=bool(r["flex_outlet"]) if "flex_outlet" in rkeys else True,
         )
     @staticmethod
     def _row_to_segment(r: sqlite3.Row) -> DuctSegment:

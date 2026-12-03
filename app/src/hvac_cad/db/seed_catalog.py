@@ -56,6 +56,16 @@ STANDARD_GRILLE_SPECS: tuple[tuple[str, str, int, float, float, float, float, fl
     ("Решётка вытяжная АМР-К 250", "Стеновой / воздуховод", 250, 230.0, 850.0, 0.0365, 2.0, 30.0, "Лиссант"),
 )
 
+# Центробежные радиальные («улитки») вентиляторы для вытяжных систем:
+# (model_name, conn_diam_mm, min_flow, max_flow, nom_flow, min_dp, max_dp, nom_dp, power_w, voltage_v, noise_dba, weight_kg, maker)
+STANDARD_RADIAL_FAN_SPECS: tuple[tuple[str, int, float, float, float, float, float, float, float, int, float, float, str], ...] = (
+    ("ВР 80-75-2.0 (улитка 0,37 кВт)", 200, 350.0, 1450.0, 950.0, 140.0, 540.0, 340.0, 370.0, 380, 56.0, 19.0, "NED"),
+    ("ВР 80-75-2.5 (улитка 0,55 кВт)", 250, 600.0, 2200.0, 1500.0, 160.0, 680.0, 420.0, 550.0, 380, 59.0, 24.0, "NED"),
+    ("ВЦ 14-46-2.5 (улитка 1,1 кВт)", 250, 850.0, 2900.0, 1950.0, 320.0, 1150.0, 760.0, 1100.0, 380, 65.0, 31.0, "NED"),
+    ("ВЦ 14-46-3.15 (улитка 1,5 кВт)", 315, 1300.0, 4200.0, 2800.0, 380.0, 1350.0, 880.0, 1500.0, 380, 68.0, 42.0, "NED"),
+    ("ВР 80-75-5.0 (улитка 2,2 кВт)", 500, 2800.0, 9200.0, 6200.0, 260.0, 1180.0, 760.0, 2200.0, 380, 70.0, 68.0, "NED"),
+)
+
 
 def seed_catalog_if_empty(conn: sqlite3.Connection) -> bool:
     """Populate catalog.db with baseline HVAC data where tables are empty.
@@ -74,7 +84,75 @@ def seed_catalog_if_empty(conn: sqlite3.Connection) -> bool:
         seeded = True
     if _seed_missing_grilles(conn):
         seeded = True
+    if _seed_missing_radial_fans(conn):
+        seeded = True
     return seeded
+
+
+def _seed_missing_radial_fans(conn: sqlite3.Connection) -> bool:
+    """Дозаполнить линейку центробежных радиальных вентиляторов («улиток») в catalog.db."""
+    existing_names = {
+        str(r[0]).lower().replace("ё", "е")
+        for r in conn.execute("SELECT model_name FROM fan_catalog").fetchall()
+    }
+    missing = [
+        spec
+        for spec in STANDARD_RADIAL_FAN_SPECS
+        if spec[0].lower().replace("ё", "е") not in existing_names
+    ]
+    if not missing:
+        return False
+    with transaction(conn):
+        conn.execute(
+            "INSERT OR IGNORE INTO manufacturers (name, country, website) VALUES (?, ?, ?)",
+            ("NED", "Россия", "https://ned.ru"),
+        )
+        maker_ids = {
+            str(r[1]): int(r[0])
+            for r in conn.execute("SELECT id, name FROM manufacturers").fetchall()
+        }
+        conn.executemany(
+            """
+            INSERT INTO fan_catalog
+                (model_name, fan_type, connection_diameter_mm, min_flow_m3h, max_flow_m3h, nominal_flow_m3h,
+                 min_pressure_pa, max_pressure_pa, nominal_pressure_pa, power_w, voltage_v, noise_dba,
+                 weight_kg, manufacturer_id)
+            VALUES (?, 'radial', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            [
+                (
+                    model_name,
+                    diam,
+                    min_q,
+                    max_q,
+                    nom_q,
+                    min_dp,
+                    max_dp,
+                    nom_dp,
+                    pwr,
+                    volt,
+                    noise,
+                    wt,
+                    maker_ids[maker],
+                )
+                for (
+                    model_name,
+                    diam,
+                    min_q,
+                    max_q,
+                    nom_q,
+                    min_dp,
+                    max_dp,
+                    nom_dp,
+                    pwr,
+                    volt,
+                    noise,
+                    wt,
+                    maker,
+                ) in missing
+            ],
+        )
+    return True
 
 
 def _seed_missing_grilles(conn: sqlite3.Connection) -> bool:

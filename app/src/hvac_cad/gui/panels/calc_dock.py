@@ -241,9 +241,16 @@ class CalcDock(QDockWidget):
             self.project_repo.save_segment(seg)
         cov = calculate_project_room_coverage(self.project_repo.load_project(), update_rooms=False)
         self._render_aero_result(aero, extra_warnings=cov.warnings)
-        pref_diam = segments[0].diameter_mm if segments else None
+        all_fans = self.catalog_repo.list_fans()
+        radial_root = next((n for n in nodes if n.node_type.value == "radial_fan"), None)
+        if radial_root is not None:
+            fans_pool = [f for f in all_fans if f.fan_type.value == "radial"] or all_fans
+            pref_diam = int(radial_root.inlet_diameter_mm)
+        else:
+            fans_pool = all_fans
+            pref_diam = segments[0].diameter_mm if segments else None
         candidates = select_fans_for_network(
-            fans=self.catalog_repo.list_fans(),
+            fans=fans_pool,
             network_flow_m3h=aero.total_flow_m3h,
             network_pressure_pa=aero.main_ring_loss_pa,
             flow_reserve_pct=sys_obj.fan_reserve_flow_pct,
@@ -452,5 +459,11 @@ class CalcDock(QDockWidget):
             if n.node_type.value == "fan":
                 n.fan_catalog_id = cand.fan.id
                 n.label = f"{sys_obj.code} ({cand.fan.model_name})"
+                self.project_repo.save_node(n)
+            elif n.node_type.value == "radial_fan":
+                n.fan_catalog_id = cand.fan.id
+                if cand.fan.nominal_flow_m3h > 0 and n.flow_m3h <= 0:
+                    n.flow_m3h = float(cand.fan.nominal_flow_m3h)
+                n.label = f"{sys_obj.code} ({cand.fan.model_name.split('(')[0].strip()})"
                 self.project_repo.save_node(n)
         self.network_recalculated.emit()

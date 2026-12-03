@@ -64,7 +64,11 @@ def find_system_root_ids(nodes: list[NetworkNode], segments: list[DuctSegment]) 
     for n in nodes:
         if n.id is None:
             continue
-        if n.node_type in UNIT_NODE_TYPES or n.node_type in (NodeType.FAN, NodeType.COLLECTOR):
+        if n.node_type in UNIT_NODE_TYPES or n.node_type in (
+            NodeType.FAN,
+            NodeType.RADIAL_FAN,
+            NodeType.COLLECTOR,
+        ):
             roots.add(n.id)
             sys_has_equip.add(n.system_id)
             if n.exhaust_system_id is not None:

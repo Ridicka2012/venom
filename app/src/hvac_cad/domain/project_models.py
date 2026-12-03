@@ -16,6 +16,7 @@ from hvac_cad.config import (
 from hvac_cad.domain.enums import (
     BOX_NODE_TYPES,
     AirCalcMethod,
+    DischargeCapType,
     DuctRenderMode,
     DuctShape,
     HeaterType,
@@ -35,13 +36,47 @@ DEFAULT_HEATER_LOSS_PA = 50.0         # Потеря давления нагре
 DEFAULT_RECOVERY_EFF_PCT = 70.0       # КПД рекуперации, %
 DEFAULT_UMBRELLA_ZETA = 1.3           # КМС зонта вытяжного
 DEFAULT_UMBRELLA_FLOW_M3H = 500.0     # Расход по умолчанию для вытяжного зонта 600×900, м³/ч
+DEFAULT_RADIAL_VERTICAL_RISE_MM = 3000.0  # Высота вертикального стояка выброса «улитки», мм
 
 _DEFAULT_BOX_SIZE_MM: dict[NodeType, tuple[float, float]] = {
     NodeType.COLLECTOR: (300.0, 700.0),
     NodeType.ERV: (1200.0, 800.0),
     NodeType.SUPPLY_UNIT: (1000.0, 600.0),
     NodeType.UMBRELLA: (600.0, 900.0),
+    NodeType.RADIAL_FAN: (700.0, 600.0),
 }
+
+DISCHARGE_CAP_ZETA: dict[DischargeCapType, float] = {
+    DischargeCapType.CAP_UMBRELLA: 1.3,
+    DischargeCapType.DEFLECTOR: 0.6,
+    DischargeCapType.TORCH: 1.0,
+    DischargeCapType.ELBOW_OUT: 1.45,
+}
+
+DISCHARGE_CAP_TITLES: dict[DischargeCapType, str] = {
+    DischargeCapType.CAP_UMBRELLA: "Зонт крышный (ЗК)",
+    DischargeCapType.DEFLECTOR: "Дефлектор (ДФ)",
+    DischargeCapType.TORCH: "Факельный выброс (открытый)",
+    DischargeCapType.ELBOW_OUT: "Отвод 90° наружу с сеткой",
+}
+
+
+def default_radial_flange_for_diameter(diam_mm: int) -> tuple[int, int]:
+    """Типовой плоский выходной фланец A×B (мм) радиальной «улитки» по диаметру всаса."""
+    d = int(diam_mm)
+    if d <= 160:
+        return (180, 130)
+    if d <= 200:
+        return (220, 160)
+    if d <= 250:
+        return (250, 180)
+    if d <= 315:
+        return (315, 220)
+    if d <= 355:
+        return (355, 250)
+    if d <= 450:
+        return (400, 280)
+    return (500, 350)
 
 
 @dataclass(slots=True)
@@ -152,10 +187,82 @@ class NetworkNode:
     reducer_flat_side: ReducerFlatSide = ReducerFlatSide.LEFT
     damper_angle_deg: float = 0.0
     end_elbow_90: bool = True
+    # --- Радиальный вентилятор «улитка» (всас, плоский выброс вверх, стояк и гибкие вставки) ---
+    inlet_shape: DuctShape = DuctShape.ROUND
+    inlet_diameter_mm: int = 250
+    inlet_width_mm: int = 250
+    inlet_height_mm: int = 180
+    outlet_shape: DuctShape = DuctShape.RECT
+    outlet_diameter_mm: int = 250
+    outlet_width_mm: int = 250
+    outlet_height_mm: int = 180
+    vertical_rise_mm: float = DEFAULT_RADIAL_VERTICAL_RISE_MM
+    stack_diameter_mm: int = 250
+    discharge_cap: DischargeCapType = DischargeCapType.CAP_UMBRELLA
+    flex_inlet: bool = True
+    flex_outlet: bool = True
 
     @property
     def is_box(self) -> bool:
         return self.node_type in BOX_NODE_TYPES
+
+    @property
+    def inlet_is_rect(self) -> bool:
+        raw = getattr(self.inlet_shape, "value", self.inlet_shape)
+        return str(raw) == "rect" and self.inlet_width_mm > 0 and self.inlet_height_mm > 0
+
+    @property
+    def outlet_is_rect(self) -> bool:
+        raw = getattr(self.outlet_shape, "value", self.outlet_shape)
+        return str(raw) == "rect" and self.outlet_width_mm > 0 and self.outlet_height_mm > 0
+
+    @property
+    def inlet_section_label(self) -> str:
+        if self.inlet_is_rect:
+            return f"{self.inlet_width_mm}×{self.inlet_height_mm}"
+        return f"Ø{self.inlet_diameter_mm}"
+
+    @property
+    def outlet_section_label(self) -> str:
+        if self.outlet_is_rect:
+            return f"{self.outlet_width_mm}×{self.outlet_height_mm}"
+        return f"Ø{self.outlet_diameter_mm}"
+
+    @property
+    def inlet_section_signature(self) -> tuple[str, int, int]:
+        if self.inlet_is_rect:
+            return ("rect", int(self.inlet_width_mm), int(self.inlet_height_mm))
+        return ("round", int(self.inlet_diameter_mm), 0)
+
+    @property
+    def outlet_section_signature(self) -> tuple[str, int, int]:
+        if self.outlet_is_rect:
+            return ("rect", int(self.outlet_width_mm), int(self.outlet_height_mm))
+        return ("round", int(self.outlet_diameter_mm), 0)
+
+    @property
+    def inlet_area_m2(self) -> float:
+        if self.inlet_is_rect:
+            return (float(self.inlet_width_mm) * float(self.inlet_height_mm)) / 1_000_000.0
+        return math.pi * ((float(self.inlet_diameter_mm) / 1000.0) ** 2) / 4.0
+
+    @property
+    def outlet_area_m2(self) -> float:
+        if self.outlet_is_rect:
+            return (float(self.outlet_width_mm) * float(self.outlet_height_mm)) / 1_000_000.0
+        return math.pi * ((float(self.outlet_diameter_mm) / 1000.0) ** 2) / 4.0
+
+    @property
+    def inlet_eq_diameter_mm(self) -> int:
+        if self.inlet_is_rect:
+            return max(50, round(math.sqrt(4.0 * float(self.inlet_width_mm) * float(self.inlet_height_mm) / math.pi)))
+        return max(50, int(self.inlet_diameter_mm))
+
+    @property
+    def outlet_eq_diameter_mm(self) -> int:
+        if self.outlet_is_rect:
+            return max(50, round(math.sqrt(4.0 * float(self.outlet_width_mm) * float(self.outlet_height_mm) / math.pi)))
+        return max(50, int(self.outlet_diameter_mm))
 
     @property
     def total_unit_loss_pa(self) -> float:
@@ -171,8 +278,10 @@ def default_box_size_mm(node_type: NodeType) -> tuple[float, float]:
 
 def apply_box_defaults(node: NetworkNode, with_heater: bool = False) -> None:
     w, h = default_box_size_mm(node.node_type)
-    node.width_mm = w
-    node.height_mm = h
+    if node.width_mm <= 0.0:
+        node.width_mm = w
+    if node.height_mm <= 0.0:
+        node.height_mm = h
     if node.node_type in (NodeType.ERV, NodeType.SUPPLY_UNIT):
         node.unit_loss_pa = DEFAULT_UNIT_LOSS_PA
         node.heater_loss_pa = DEFAULT_HEATER_LOSS_PA
@@ -183,6 +292,16 @@ def apply_box_defaults(node: NetworkNode, with_heater: bool = False) -> None:
         node.zeta_override = DEFAULT_UMBRELLA_ZETA
         if node.flow_m3h <= 0.0:
             node.flow_m3h = DEFAULT_UMBRELLA_FLOW_M3H
+    if node.node_type == NodeType.RADIAL_FAN:
+        fw, fh = default_radial_flange_for_diameter(node.inlet_diameter_mm)
+        if node.inlet_width_mm <= 0:
+            node.inlet_width_mm = fw
+        if node.inlet_height_mm <= 0:
+            node.inlet_height_mm = fh
+        if node.outlet_width_mm <= 0:
+            node.outlet_width_mm = fw
+        if node.outlet_height_mm <= 0:
+            node.outlet_height_mm = fh
 
 
 @dataclass(slots=True)

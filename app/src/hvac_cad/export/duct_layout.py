@@ -15,7 +15,7 @@ from dataclasses import dataclass, field, replace
 from hvac_cad.domain.duct_kinds import is_flexible_segment
 from hvac_cad.domain.enums import (
     BOX_NODE_TYPES,
-    UNIT_NODE_TYPES,
+    PORTED_BOX_TYPES,
     NodeType,
     ReducerFlatSide,
     ReducerType,
@@ -24,11 +24,12 @@ from hvac_cad.domain.project_models import DuctSegment, NetworkNode, ProjectData
 from hvac_cad.export.silencers import SilencerGeometry
 from hvac_cad.gui.scene.box_geometry import (
     BOX_TITLES,
-    PORT_TITLES,
     box_ports,
     box_rect,
     box_size,
     port_offset_mm,
+    port_title,
+    radial_fan_plan_primitives,
     segment_end_points,
 )
 from hvac_cad.gui.scene.fitting_geometry import (
@@ -168,7 +169,7 @@ def _rect_lines(x0: float, y0: float, x1: float, y1: float) -> list[tuple[Point,
 
 
 def _box_title_text(node: NetworkNode) -> str:
-    """Надпись над боксом: метка или название, производительность, КПД рекуперации, размер зонта."""
+    """Надпись над боксом: метка или название, производительность, КПД рекуперации, размер зонта/улитки."""
     text = node.label or BOX_TITLES.get(node.node_type, "")
     if node.node_type == NodeType.ERV:
         if node.flow_m3h > 0:
@@ -182,6 +183,11 @@ def _box_title_text(node: NetworkNode) -> str:
         text += f" ({w:.0f}×{h:.0f})"
         if node.flow_m3h > 0:
             text += f"  {node.flow_m3h:.0f} м³/ч"
+    elif node.node_type == NodeType.RADIAL_FAN:
+        rise_txt = f", H={node.vertical_rise_mm / 1000.0:g}м" if node.vertical_rise_mm > 0 else ""
+        text += f" ({node.inlet_section_label}→↑{node.outlet_section_label}{rise_txt})"
+        if node.flow_m3h > 0:
+            text += f"  L={node.flow_m3h:g} м³/ч"
     return text
 
 
@@ -200,7 +206,11 @@ def build_box_layout(node: NetworkNode) -> BoxLayout | None:
     labels: list[BoxLabel] = []
 
     # Заголовок: у items.py привязан к левому верхнему углу бокса
-    title_room = max(w * 1.4, 900.0) if node.node_type in (NodeType.UMBRELLA, NodeType.ERV, NodeType.SUPPLY_UNIT) else w * 0.80
+    title_room = (
+        max(w * 1.6, 1100.0)
+        if node.node_type in (NodeType.UMBRELLA, NodeType.ERV, NodeType.SUPPLY_UNIT, NodeType.RADIAL_FAN)
+        else w * 0.80
+    )
     labels.append(BoxLabel(_box_title_text(node), (x0, y0), "left", title_room))
 
     if node.node_type == NodeType.COLLECTOR:
@@ -220,6 +230,31 @@ def build_box_layout(node: NetworkNode) -> BoxLayout | None:
             node=node,
             rect=(x0, y0, x1, y1),
             lines=lines,
+            circles=circles,
+            labels=labels,
+        )
+
+    if node.node_type == NodeType.RADIAL_FAN:
+        rf_lines, rf_circles, rf_polys = radial_fan_plan_primitives(node, local_coords=False)
+        lines.extend(rf_lines)
+        circles.extend(rf_circles)
+        polygons.extend(rf_polys)
+        for port, (pt, nrm) in box_ports(node).items():
+            px, py = pt
+            pt_lbl = port_title(node, port)
+            if nrm[0] > 0.5:
+                labels.append(BoxLabel(pt_lbl, (px - 26.0, py), "right", w * 0.36))
+            elif nrm[0] < -0.5:
+                labels.append(BoxLabel(pt_lbl, (px + 26.0, py), "left", w * 0.36))
+            elif nrm[1] < -0.5:  # верхняя грань
+                labels.append(BoxLabel(pt_lbl, (px + 24.0, py + 72.0), "left", w * 0.44))
+            else:  # нижняя грань
+                labels.append(BoxLabel(pt_lbl, (px + 24.0, py - 42.0), "left", w * 0.44))
+        return BoxLayout(
+            node=node,
+            rect=(x0, y0, x1, y1),
+            lines=lines,
+            polygons=polygons,
             circles=circles,
             labels=labels,
         )
@@ -261,14 +296,15 @@ def build_box_layout(node: NetworkNode) -> BoxLayout | None:
         polylines.append(_zigzag_points(cx + w * 0.16, cx + w * 0.32, row_y, amp))
 
     # Подписи патрубков (только у установок)
-    if node.node_type in UNIT_NODE_TYPES:
+    if node.node_type in PORTED_BOX_TYPES:
         for port, (pt, nrm) in box_ports(node).items():
             px, py = pt
+            pt_lbl = port_title(node, port)
             # У items.py правый порт подписан правым краем текста, левый — левым
             if nrm[0] > 0:
-                labels.append(BoxLabel(PORT_TITLES[port], (px - 30.0, py), "right", w * 0.38))
+                labels.append(BoxLabel(pt_lbl, (px - 30.0, py), "right", w * 0.38))
             else:
-                labels.append(BoxLabel(PORT_TITLES[port], (px + 30.0, py), "left", w * 0.38))
+                labels.append(BoxLabel(pt_lbl, (px + 30.0, py), "left", w * 0.38))
         # Подпись мощности нагревателя под зигзагом
         if node.heater_enabled:
             kind_raw = getattr(node.heater_type, "value", node.heater_type)

@@ -36,6 +36,7 @@ from PySide6.QtWidgets import (
 from hvac_cad.domain.duct_kinds import is_flexible_segment
 from hvac_cad.domain.enums import (
     BOX_NODE_TYPES,
+    PORTED_BOX_TYPES,
     UNIT_NODE_TYPES,
     DuctRenderMode,
     NodeType,
@@ -45,10 +46,11 @@ from hvac_cad.domain.enums import (
 from hvac_cad.domain.project_models import DuctSegment, NetworkNode
 from hvac_cad.gui.scene.box_geometry import (
     BOX_TITLES,
-    PORT_TITLES,
     box_ports,
     box_size,
     port_offset_mm,
+    port_title,
+    radial_fan_plan_primitives,
     segment_end_points,
 )
 from hvac_cad.gui.scene.fitting_geometry import (
@@ -763,13 +765,14 @@ class NodeGraphicsItem(QGraphicsItem):
         font.setBold(True)
         self._text.setFont(font)
         self._text.setBrush(QBrush(self.color.darker(140)))
-        # Подписи патрубков и нагревателя (только у установок)
+        # Подписи патрубков и нагревателя (у установок и радиальной «улитки»)
         self._port_labels: dict[UnitPort, _ScreenLabel] = {}
         self._heater_label: _ScreenLabel | None = None
-        if node.node_type in UNIT_NODE_TYPES:
+        if node.node_type in PORTED_BOX_TYPES:
             for port in box_ports(node):
                 self._port_labels[port] = self._make_small_label()
-            self._heater_label = self._make_small_label()
+            if node.node_type in UNIT_NODE_TYPES:
+                self._heater_label = self._make_small_label()
         self.refresh_label()
 
     def _make_small_label(self) -> _ScreenLabel:
@@ -1289,6 +1292,19 @@ class NodeGraphicsItem(QGraphicsItem):
             painter.setBrush(QBrush(QColor("#FFFFFF")))
             painter.drawEllipse(QPointF(0.0, 0.0), r, r)
             return
+        if nt == NodeType.RADIAL_FAN:
+            rf_lines, rf_circles, rf_polys = radial_fan_plan_primitives(node, local_coords=True)
+            painter.setPen(thin)
+            painter.setBrush(QBrush(QColor("#FFFFFF")))
+            for (cx_m, cy_m), rad in rf_circles:
+                painter.drawEllipse(QPointF(cx_m, cy_m), rad, rad)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            for (ax, ay), (bx, by) in rf_lines:
+                painter.drawLine(QPointF(ax, ay), QPointF(bx, by))
+            painter.setBrush(QBrush(self.color))
+            for poly_pts in rf_polys:
+                painter.drawPolygon(_qpoly(poly_pts))
+            return
         row_y = self._heater_row_y(h)
         arrow_size = max(min(w, h) * 0.06, 30.0)
         if nt == NodeType.ERV:
@@ -1376,30 +1392,45 @@ class NodeGraphicsItem(QGraphicsItem):
             text += f" ({w:.0f}×{h:.0f})"
             if node.flow_m3h > 0:
                 text += f"  {node.flow_m3h:.0f} м³/ч"
+        elif node.node_type == NodeType.RADIAL_FAN:
+            rise_txt = f", H={node.vertical_rise_mm / 1000.0:g}м" if node.vertical_rise_mm > 0 else ""
+            text += f" ({node.inlet_section_label}→↑{node.outlet_section_label}{rise_txt})"
+            if node.flow_m3h > 0:
+                text += f"  L={node.flow_m3h:g} м³/ч"
         return text
 
     def _place_box_labels(self) -> None:
         node = self.node
-        if node.node_type not in UNIT_NODE_TYPES:
+        if node.node_type not in PORTED_BOX_TYPES:
             return
         w, h = box_size(node)
         ports = box_ports(node)
-        heater = bool(node.heater_enabled)
+        heater = bool(node.heater_enabled) and node.node_type in UNIT_NODE_TYPES
         row_y = self._heater_row_y(h)
         left_room = 0.2 if node.node_type == NodeType.SUPPLY_UNIT else 0.38
         for port, lab in self._port_labels.items():
-            (px, py), (nx, _ny) = ports[port]
+            if port not in ports:
+                continue
+            (px, py), (nx, ny) = ports[port]
             lx, ly = px - node.x_mm, py - node.y_mm
-            lab.setText(PORT_TITLES[port])
+            lab.setText(port_title(node, port))
             width = lab.boundingRect().width()
-            if nx > 0:
-                lab.setPos(lx - 30.0, ly)
+            if nx > 0.5:
+                lab.setPos(lx - 26.0, ly)
                 lab.setTransform(QTransform.fromTranslate(-width, -17.0))
                 lab.room_mm = w * (0.16 if (heater and abs(ly - row_y) < 1.0) else 0.38)
-            else:
-                lab.setPos(lx + 30.0, ly)
+            elif nx < -0.5:
+                lab.setPos(lx + 26.0, ly)
                 lab.setTransform(QTransform.fromTranslate(0.0, -17.0))
                 lab.room_mm = w * left_room
+            elif ny < -0.5:  # верхняя грань
+                lab.setPos(lx, ly + 22.0)
+                lab.setTransform(QTransform.fromTranslate(-width / 2.0, 2.0))
+                lab.room_mm = w * 0.46
+            else:  # нижняя грань
+                lab.setPos(lx, ly - 22.0)
+                lab.setTransform(QTransform.fromTranslate(-width / 2.0, -18.0))
+                lab.room_mm = w * 0.46
         hl = self._heater_label
         if hl is not None:
             hl.setVisible(heater)

@@ -20,7 +20,13 @@ from hvac_cad.domain.arktos_data import (
     tee_dimensions_mm,
 )
 from hvac_cad.domain.duct_kinds import is_flexible_segment
-from hvac_cad.domain.enums import HeaterType, NodeType, UNIT_NODE_TYPES
+from hvac_cad.domain.enums import (
+    UNIT_NODE_TYPES,
+    DischargeCapType,
+    HeaterType,
+    NodeType,
+    UnitPort,
+)
 from hvac_cad.domain.project_models import ProjectData
 from hvac_cad.export.callouts import find_system_root_ids, is_auto_end_elbow_90
 from hvac_cad.gui.scene.box_geometry import box_size, segment_end_points
@@ -117,7 +123,7 @@ def build_equipment_specification(
     spec_rows: list[SpecRow] = []
     pos_idx = 1
 
-    # 1. Fans (from FAN nodes on plan, fallback to system fan_catalog_id)
+    # 1. Fans (from FAN and RADIAL_FAN nodes on plan, fallback to system fan_catalog_id)
     fan_counts: dict[tuple[str, str, str], int] = defaultdict(int)
     for node in project.nodes:
         if node.node_type == NodeType.FAN:
@@ -132,6 +138,25 @@ def build_equipment_specification(
             else:
                 model_lbl = f"L={node.flow_m3h:g} м³/ч" if node.flow_m3h > 0 else (node.label or "По расчёту")
                 key = ("Вентилятор вентиляционной системы", model_lbl, "-")
+            fan_counts[key] += 1
+        elif node.node_type == NodeType.RADIAL_FAN:
+            flow_part = f", L={node.flow_m3h:g} м³/ч" if node.flow_m3h > 0 else ""
+            ports_part = f"всас {node.inlet_section_label}, выброс ↑ {node.outlet_section_label}"
+            if node.fan_catalog_id and node.fan_catalog_id in fans_by_id:
+                f = fans_by_id[node.fan_catalog_id]
+                pwr_kw = round(f.power_w / 1000.0, 2)
+                key = (
+                    f"Вентилятор радиальный вытяжной (улитка, {ports_part}, N={pwr_kw:g} кВт{flow_part})",
+                    f.model_name,
+                    f.manufacturer_name or "По каталогу",
+                )
+            else:
+                model_lbl = node.label or "ВР (улитка)"
+                key = (
+                    f"Вентилятор радиальный вытяжной (улитка, {ports_part}{flow_part})",
+                    model_lbl,
+                    "По проекту",
+                )
             fan_counts[key] += 1
     if not fan_counts:
         for sys_obj in project.systems:
@@ -260,6 +285,33 @@ def build_equipment_specification(
                 nipple_counts[diam] += pieces - 1
         if is_fitting_node(a) and is_fitting_node(b):
             coupling_counts[diam] += 1
+
+    # Вертикальные участки выброса вверх для радиальных «улиток» (добавляем к длинам воздуховодов)
+    for node in project.nodes:
+        if node.node_type != NodeType.RADIAL_FAN or node.id is None:
+            continue
+        rise = max(0.0, float(node.vertical_rise_mm))
+        if rise <= 0.0:
+            continue
+        dis_segs = [
+            s
+            for s, _o in incident.get(node.id, [])
+            if (s.start_port if s.start_node_id == node.id else s.end_port) == UnitPort.DISCHARGE
+        ]
+        if not dis_segs:
+            d_st = max(80, int(node.stack_diameter_mm))
+            duct_len_mm[(False, "round", d_st, 0)] += rise
+            pieces = int(math.ceil(rise / piece_mm - 1e-9))
+            if pieces > 1:
+                nipple_counts[d_st] += pieces - 1
+        else:
+            s_out = dis_segs[0]
+            sh_k, sa, sb = s_out.section_signature
+            duct_len_mm[(False, sh_k, sa, sb)] += rise
+            if not s_out.is_rect:
+                pieces = int(math.ceil(rise / piece_mm - 1e-9))
+                if pieces > 1:
+                    nipple_counts[int(s_out.diameter_mm)] += pieces - 1
     # Простое разделение круглой трубы узлом с двумя трубами одного диаметра — стык, нужен ниппель
     for node in project.nodes:
         if node.node_type != NodeType.JUNCTION or node.id is None:
@@ -493,9 +545,152 @@ def build_equipment_specification(
                     key = (3, main_d, branch_d, name, f"КТ-У-{main_d}-{branch_d}", CATALOG_MANUFACTURER)
             fit_counts[key] += 1
 
+    # Переходы от плоского/круглого патрубка «улитки», оголовки стояков и гибкие вставки
+    flex_counts: dict[tuple[str, str], int] = defaultdict(int)
+
+    def _add_flange_transition(
+        sig_from: tuple[str, int, int],
+        lbl_from: str,
+        sig_to: tuple[str, int, int],
+        lbl_to: str,
+    ) -> None:
+        if sig_from == sig_to:
+            return
+        sh1, a1, _b1 = sig_from
+        sh2, a2, _b2 = sig_to
+        w_big = max(a1, a2)
+        w_small = min(a1, a2)
+        if sh1 != sh2:
+            fit_counts[(
+                2, w_big, w_small,
+                f"Переход прям./кругл. {lbl_from}→{lbl_to}",
+                f"ППК-{lbl_from}-{lbl_to}",
+                CATALOG_MANUFACTURER,
+            )] += 1
+        elif sh1 == "rect":
+            fit_counts[(
+                2, w_big, w_small,
+                f"Переход прямоугольный {lbl_from}→{lbl_to}",
+                f"ПП-{lbl_from}-{lbl_to}",
+                CATALOG_MANUFACTURER,
+            )] += 1
+        else:
+            d_big, d_small = max(a1, a2), min(a1, a2)
+            fit_counts[(
+                2, d_big, d_small,
+                f"Переход концентрический Ø{d_big}→Ø{d_small}",
+                f"КП-{d_big}-{d_small}",
+                CATALOG_MANUFACTURER,
+            )] += 1
+
+    for node in project.nodes:
+        if node.node_type != NodeType.RADIAL_FAN or node.id is None:
+            continue
+        inc_list = incident.get(node.id, [])
+        in_segs = [
+            s
+            for s, _o in inc_list
+            if (s.start_port if s.start_node_id == node.id else s.end_port) != UnitPort.DISCHARGE
+        ]
+        dis_segs = [
+            s
+            for s, _o in inc_list
+            if (s.start_port if s.start_node_id == node.id else s.end_port) == UnitPort.DISCHARGE
+        ]
+
+        # Всас: переход при несовпадении сечения + опциональная гибкая вставка
+        if len(in_segs) == 1:
+            s_in = in_segs[0]
+            _add_flange_transition(
+                s_in.section_signature,
+                s_in.section_label,
+                node.inlet_section_signature,
+                node.inlet_section_label,
+            )
+        if node.flex_inlet:
+            if node.inlet_is_rect:
+                flex_counts[(
+                    f"Гибкая вставка прямоугольная {node.inlet_section_label} (на всасе)",
+                    f"ГВП-{node.inlet_section_label}",
+                )] += 1
+            else:
+                flex_counts[(
+                    f"Гибкая вставка круглая Ø{node.inlet_diameter_mm} (на всасе)",
+                    f"ГВК-{node.inlet_diameter_mm}",
+                )] += 1
+
+        # Выброс вверх: гибкая вставка + либо стояк с переходом и оголовком, либо уход в горизонт с отводом 90°
+        if node.flex_outlet:
+            if node.outlet_is_rect:
+                flex_counts[(
+                    f"Гибкая вставка прямоугольная {node.outlet_section_label} (на выбросе)",
+                    f"ГВП-{node.outlet_section_label}",
+                )] += 1
+            else:
+                flex_counts[(
+                    f"Гибкая вставка круглая Ø{node.outlet_diameter_mm} (на выбросе)",
+                    f"ГВК-{node.outlet_diameter_mm}",
+                )] += 1
+
+        if not dis_segs:
+            d_st = max(80, int(node.stack_diameter_mm))
+            _add_flange_transition(
+                node.outlet_section_signature,
+                node.outlet_section_label,
+                ("round", d_st, 0),
+                f"Ø{d_st}",
+            )
+            if node.discharge_cap == DischargeCapType.CAP_UMBRELLA:
+                fit_counts[(
+                    7, d_st, 0,
+                    f"Зонт крышный вытяжной Ø{d_st}",
+                    f"ЗК-{d_st}",
+                    CATALOG_MANUFACTURER,
+                )] += 1
+            elif node.discharge_cap == DischargeCapType.DEFLECTOR:
+                fit_counts[(
+                    7, d_st, 1,
+                    f"Дефлектор вентиляционный Ø{d_st}",
+                    f"ДФ-{d_st}",
+                    CATALOG_MANUFACTURER,
+                )] += 1
+            elif node.discharge_cap == DischargeCapType.ELBOW_OUT:
+                fit_counts[(
+                    1, 90, d_st,
+                    f"Отвод 90° наружный с защитной сеткой Ø{d_st}",
+                    f"КО-У-90-{d_st}-С",
+                    CATALOG_MANUFACTURER,
+                )] += 1
+        else:
+            s_out = dis_segs[0]
+            _add_flange_transition(
+                node.outlet_section_signature,
+                node.outlet_section_label,
+                s_out.section_signature,
+                s_out.section_label,
+            )
+            if s_out.is_rect:
+                fit_counts[(
+                    1, 90, int(round(s_out.plan_width_mm)),
+                    f"Отвод прямоугольный 90° {s_out.section_label}",
+                    f"ОП-90-{s_out.section_label}",
+                    CATALOG_MANUFACTURER,
+                )] += 1
+            else:
+                fit_counts[(
+                    1, 90, int(s_out.diameter_mm),
+                    f"Отвод 90° Ø{s_out.diameter_mm}",
+                    f"КО-У-90-{s_out.diameter_mm}",
+                    CATALOG_MANUFACTURER,
+                )] += 1
+
     for key in sorted(fit_counts):
         _order, _d1, _d2, name, model, mfg = key
         spec_rows.append(SpecRow(str(pos_idx), name, model, mfg, "шт.", float(fit_counts[key])))
+        pos_idx += 1
+
+    for (fname, fmodel), fcnt in sorted(flex_counts.items()):
+        spec_rows.append(SpecRow(str(pos_idx), fname, fmodel, CATALOG_MANUFACTURER, "шт.", float(fcnt)))
         pos_idx += 1
 
     # 5а. Соединители: ниппели и муфты

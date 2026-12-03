@@ -16,6 +16,7 @@ from hvac_cad.config import (
     AIR_KINEMATIC_VISCOSITY_M2_S,
     DEFAULT_BRANCH_IMBALANCE_LIMIT_PCT,
     DEFAULT_ELBOW_RADIUS_RATIO,
+    DEFAULT_STEEL_ROUGHNESS_MM,
 )
 from hvac_cad.domain.calc_models import (
     BranchAeroResult,
@@ -37,6 +38,8 @@ from hvac_cad.domain.enums import (
 from hvac_cad.domain.project_models import (
     DEFAULT_COLLECTOR_ZETA,
     DEFAULT_UMBRELLA_ZETA,
+    DISCHARGE_CAP_TITLES,
+    DISCHARGE_CAP_ZETA,
     DuctSegment,
     NetworkNode,
     VentSystem,
@@ -203,7 +206,19 @@ def calculate_network_aerodynamics(
     for s in segments:
         if s.system_id != system.id or s.id is None:
             continue
-        if s.start_port in _OPEN_PORTS or s.end_port in _OPEN_PORTS:
+        sn = sys_nodes.get(s.start_node_id)
+        en = sys_nodes.get(s.end_node_id)
+        start_blocked = (
+            s.start_port in _OPEN_PORTS
+            and sn is not None
+            and sn.node_type in UNIT_NODE_TYPES
+        )
+        end_blocked = (
+            s.end_port in _OPEN_PORTS
+            and en is not None
+            and en.node_type in UNIT_NODE_TYPES
+        )
+        if start_blocked or end_blocked:
             warnings.append(
                 f"Участок {s.id} подключён к патрубку «забор» или «выброс» установки — "
                 "в расчёт не включён (эти патрубки открытые)."
@@ -222,9 +237,11 @@ def calculate_network_aerodynamics(
             warnings=warnings,
         )
 
-    # Find root node (prefer unit, then FAN, fallback to OPEN_END)
+    # Find root node (prefer unit, then FAN / RADIAL_FAN, fallback to OPEN_END)
     unit_nodes = [n for n in sys_nodes.values() if n.node_type in UNIT_NODE_TYPES]
-    fan_nodes = [n for n in sys_nodes.values() if n.node_type == NodeType.FAN]
+    fan_nodes = [
+        n for n in sys_nodes.values() if n.node_type in (NodeType.FAN, NodeType.RADIAL_FAN)
+    ]
     if unit_nodes:
         root_node = unit_nodes[0]
         if len(unit_nodes) > 1:
@@ -298,10 +315,19 @@ def calculate_network_aerodynamics(
     if len(visited) < len(sys_nodes):
         warnings.append("Некоторые узлы сети не связаны с вентилятором и исключены из расчёта.")
 
-    # Detect inline FAN with a series outdoor suction/discharge line on one side
+    # Detect inline FAN / RADIAL_FAN with a series outdoor suction/discharge line on one side
     series_outdoor_nodes: set[int] = set()
     root_kids = children_segs[root_node.id]  # type: ignore[index]
-    if root_node.node_type == NodeType.FAN and len(root_kids) == 2:
+    if root_node.node_type == NodeType.RADIAL_FAN:
+        for child_id, child_seg in root_kids:
+            port_on_root = (
+                child_seg.start_port
+                if child_seg.start_node_id == root_node.id
+                else child_seg.end_port
+            )
+            if port_on_root == UnitPort.DISCHARGE:
+                series_outdoor_nodes.update(_collect_subtree_nodes(child_id, children_segs))
+    elif root_node.node_type == NodeType.FAN and len(root_kids) == 2:
         c0_out = _is_outdoor_series_chain(root_kids[0][0], sys_nodes, children_segs, terminals_by_id)
         c1_out = _is_outdoor_series_chain(root_kids[1][0], sys_nodes, children_segs, terminals_by_id)
         if c0_out and not c1_out:
@@ -344,7 +370,7 @@ def calculate_network_aerodynamics(
 
     # Проверка паспортной производительности установок и вентиляторов (м³/ч)
     for eq in sys_nodes.values():
-        if eq.node_type not in (NodeType.ERV, NodeType.SUPPLY_UNIT, NodeType.FAN):
+        if eq.node_type not in (NodeType.ERV, NodeType.SUPPLY_UNIT, NodeType.FAN, NodeType.RADIAL_FAN):
             continue
         cap = float(eq.flow_m3h or 0.0)
         if cap <= 0.0:
@@ -688,6 +714,17 @@ def calculate_network_aerodynamics(
             f"{_unit_title(root_node)}: потеря давления {unit_loss:.0f} Па ({parts}) "
             "прибавлена к ΔP главного кольца.",
         )
+    elif root_node.node_type == NodeType.RADIAL_FAN and total_flow > 0.0:
+        unit_loss, stack_vel, fan_note = _calc_radial_fan_extra_loss(
+            fan_node=root_node,
+            root_kids=root_kids,
+            total_flow_m3h=total_flow,
+            air_density=air_density,
+            kinematic_viscosity=kinematic_viscosity,
+        )
+        max_velocity = max(max_velocity, stack_vel)
+        if fan_note:
+            warnings.insert(0, fan_note)
 
     ordered_seg_results = [seg_results_by_id[s.id] for s in sys_segs if s.id in seg_results_by_id]  # type: ignore[index]
 
@@ -701,3 +738,117 @@ def calculate_network_aerodynamics(
         branches=branches,
         warnings=warnings,
     )
+
+
+def _calc_radial_fan_extra_loss(
+    fan_node: NetworkNode,
+    root_kids: list[tuple[int, DuctSegment]],
+    total_flow_m3h: float,
+    air_density: float,
+    kinematic_viscosity: float,
+) -> tuple[float, float, str]:
+    """Потери давления на переходах патрубков и вертикальном выбросе вверх «улитки» (Па)."""
+    q_m3s = max(0.0, total_flow_m3h) / 3600.0
+    if q_m3s <= 0.0:
+        return (0.0, 0.0, "")
+
+    inlet_segs: list[DuctSegment] = []
+    discharge_segs: list[DuctSegment] = []
+    for _cid, cseg in root_kids:
+        port = cseg.start_port if cseg.start_node_id == fan_node.id else cseg.end_port
+        if port == UnitPort.DISCHARGE:
+            discharge_segs.append(cseg)
+        else:
+            inlet_segs.append(cseg)
+
+    extra_pa = 0.0
+    max_v = 0.0
+    parts: list[str] = []
+
+    # 1. Переход на всасе (если подводящая труба отличается по форме или размеру от патрубка всаса)
+    if len(inlet_segs) == 1:
+        seg_in = inlet_segs[0]
+        if seg_in.section_signature != fan_node.inlet_section_signature:
+            d_seg_eq = max(50, round(seg_in.area_equivalent_diameter_mm))
+            d_in_eq = fan_node.inlet_eq_diameter_mm
+            z_in = calc_reducer_zeta(d_seg_eq, d_in_eq)
+            if seg_in.is_rect != fan_node.inlet_is_rect:
+                z_in += 0.12
+            v_in = q_m3s / max(fan_node.inlet_area_m2, 1e-6)
+            dp_in = z_in * 0.5 * air_density * (v_in ** 2)
+            extra_pa += dp_in
+            parts.append(f"всас {seg_in.section_label}→{fan_node.inlet_section_label}: {dp_in:.1f} Па")
+
+    rise_m = max(0.0, float(fan_node.vertical_rise_mm) / 1000.0)
+    rough_m = DEFAULT_STEEL_ROUGHNESS_MM / 1000.0
+
+    # 2A. На плане НЕ нарисована горизонтальная труба выброса -> чистый вертикальный стояк вверх ↑
+    if not discharge_segs:
+        d_stack_mm = max(80, int(fan_node.stack_diameter_mm))
+        d_stack_m = d_stack_mm / 1000.0
+        area_st = math.pi * (d_stack_m ** 2) / 4.0
+        v_st = q_m3s / max(area_st, 1e-6)
+        max_v = max(max_v, v_st)
+        p_dyn_st = 0.5 * air_density * (v_st ** 2)
+
+        # Переход с плоского фланца улитки (A×B) на круглый стояк ØD
+        stack_sig = ("round", d_stack_mm, 0)
+        if fan_node.outlet_section_signature != stack_sig:
+            z_out = calc_reducer_zeta(fan_node.outlet_eq_diameter_mm, d_stack_mm)
+            if fan_node.outlet_is_rect:
+                z_out += 0.12
+            dp_tr = z_out * p_dyn_st
+            extra_pa += dp_tr
+            parts.append(f"переход {fan_node.outlet_section_label}→Ø{d_stack_mm}: {dp_tr:.1f} Па")
+
+        # Трение вертикального участка H_выбр
+        if rise_m > 0.01:
+            re_st = v_st * d_stack_m / kinematic_viscosity if v_st > 0 else 0.0
+            lam_st = calc_friction_factor_altshul(re_st, d_stack_m, rough_m)
+            dp_lin = (lam_st * rise_m / d_stack_m) * p_dyn_st
+            extra_pa += dp_lin
+            parts.append(f"стояк ↑ Ø{d_stack_mm} H={rise_m:.1f} м: {dp_lin:.1f} Па")
+
+        # Оголовок вертикальной шахты (зонт / дефлектор / факел / отвод 90°)
+        z_cap = DISCHARGE_CAP_ZETA.get(fan_node.discharge_cap, 1.3)
+        dp_cap = z_cap * p_dyn_st
+        extra_pa += dp_cap
+        cap_title = DISCHARGE_CAP_TITLES.get(fan_node.discharge_cap, "Оголовок")
+        parts.append(f"{cap_title.lower()}: {dp_cap:.1f} Па")
+    else:
+        # 2B. От порта «Выброс ↑» потянута горизонтальная трасса по плану:
+        # учитываем вертикальный подъём H_выбр + отвод 90° с вертикали в горизонт + переход на фланце (если есть)
+        seg_out = discharge_segs[0]
+        v_seg = q_m3s / max(seg_out.area_m2, 1e-6)
+        p_dyn_seg = 0.5 * air_density * (v_seg ** 2)
+        d_hyd_m = seg_out.hydraulic_diameter_mm / 1000.0
+        d_seg_eq = max(50, round(seg_out.area_equivalent_diameter_mm))
+
+        if seg_out.section_signature != fan_node.outlet_section_signature:
+            z_tr = calc_reducer_zeta(fan_node.outlet_eq_diameter_mm, d_seg_eq)
+            if seg_out.is_rect != fan_node.outlet_is_rect:
+                z_tr += 0.12
+            dp_tr = z_tr * p_dyn_seg
+            extra_pa += dp_tr
+            parts.append(f"переход {fan_node.outlet_section_label}→{seg_out.section_label}: {dp_tr:.1f} Па")
+
+        if rise_m > 0.01 and d_hyd_m > 0:
+            re_r = v_seg * d_hyd_m / kinematic_viscosity if v_seg > 0 else 0.0
+            lam_r = calc_friction_factor_altshul(re_r, d_hyd_m, rough_m)
+            dp_rise = (lam_r * rise_m / d_hyd_m) * p_dyn_seg
+            extra_pa += dp_rise
+            parts.append(f"подъём ↑ H={rise_m:.1f} м: {dp_rise:.1f} Па")
+
+        z_elb90 = calc_elbow_zeta(90.0, DEFAULT_ELBOW_RADIUS_RATIO) + (0.08 if seg_out.is_rect else 0.0)
+        dp_elb = z_elb90 * p_dyn_seg
+        extra_pa += dp_elb
+        parts.append(f"отвод 90° с вертикали в горизонт: {dp_elb:.1f} Па")
+
+    title = fan_node.label or "Улитка"
+    note = (
+        f"Радиальный вентилятор «{title}» (выброс вверх ↑): ΔPдоп = {extra_pa:.1f} Па "
+        f"({'; '.join(parts)}) прибавлено к главному кольцу."
+        if parts
+        else ""
+    )
+    return (extra_pa, max_v, note)

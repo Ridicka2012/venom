@@ -42,12 +42,26 @@ class NodeType(StrEnum):
     CROSS = "cross"                # Крестовина (четыре трубы)
     DAMPER = "damper"              # Дроссель-клапан на прямом участке
     UMBRELLA = "umbrella"          # Зонт вентиляционный (прямоугольный значок)
+    RADIAL_FAN = "radial_fan"      # Центробежный радиальный вытяжной вентилятор (улитка)
+
+
+class DischargeCapType(StrEnum):
+    """Оформление оголовка вертикального выбросного стояка «улитки»."""
+
+    CAP_UMBRELLA = "umbrella"   # Зонт крышный вытяжной (ЗК), ζ ≈ 1.3
+    DEFLECTOR = "deflector"     # Дефлектор вентиляционный (ДФ), ζ ≈ 0.6
+    TORCH = "torch"             # Факельный выброс вверх (открытый), ζ ≈ 1.0
+    ELBOW_OUT = "elbow_out"     # Отвод 90° наружу с защитной сеткой, ζ ≈ 1.45
+
+
 # Узлы, которые рисуются прямоугольным боксом (трубы подходят к краю бокса)
 BOX_NODE_TYPES = frozenset(
-    {NodeType.COLLECTOR, NodeType.ERV, NodeType.SUPPLY_UNIT, NodeType.UMBRELLA}
+    {NodeType.COLLECTOR, NodeType.ERV, NodeType.SUPPLY_UNIT, NodeType.UMBRELLA, NodeType.RADIAL_FAN}
 )
 # Узлы-установки (с потерей давления и нагревателем)
 UNIT_NODE_TYPES = frozenset({NodeType.ERV, NodeType.SUPPLY_UNIT})
+# Боксы с именованными патрубками подключения (box_ports)
+PORTED_BOX_TYPES = frozenset({NodeType.ERV, NodeType.SUPPLY_UNIT, NodeType.RADIAL_FAN})
 class ReducerType(StrEnum):
     """Тип перехода по каталогу Арктос."""
     CENTRAL = "central"  # Тип 1: центральный (концентрический)

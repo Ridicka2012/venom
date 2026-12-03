@@ -6,12 +6,14 @@
 """
 from __future__ import annotations
 
-from hvac_cad.domain.enums import BOX_NODE_TYPES, UNIT_NODE_TYPES, NodeType, UnitPort
+import math
+
+from hvac_cad.domain.enums import BOX_NODE_TYPES, PORTED_BOX_TYPES, NodeType, UnitPort
 from hvac_cad.domain.project_models import NetworkNode, default_box_size_mm
 
 Point = tuple[float, float]
 
-# Открытые патрубки: трубы к ним не подключаются
+# Открытые патрубки ПВУ / приточной установки: трубы к ним не подключаются
 OPEN_PORTS = frozenset({UnitPort.INTAKE, UnitPort.DISCHARGE})
 
 PORT_TITLES: dict[UnitPort, str] = {
@@ -26,14 +28,41 @@ BOX_TITLES: dict[NodeType, str] = {
     NodeType.ERV: "ПВУ",
     NodeType.SUPPLY_UNIT: "Приточная установка",
     NodeType.UMBRELLA: "Зонт вытяжной",
+    NodeType.RADIAL_FAN: "Вентилятор радиальный (улитка)",
 }
 
 
+def radial_quarter_turns(node: NetworkNode) -> int:
+    """Поворот корпуса «улитки» шагами по 90°: 0 (0°), 1 (90°), 2 (180°), 3 (270°)."""
+    return int(round(float(node.rotation_deg) / 90.0)) % 4
+
+
+def port_title(node: NetworkNode, port: UnitPort) -> str:
+    """Название патрубка с учётом типа оборудования."""
+    if node.node_type == NodeType.RADIAL_FAN:
+        if port == UnitPort.EXHAUST:
+            return "Всас"
+        if port == UnitPort.DISCHARGE:
+            return "Выброс ↑"
+    return PORT_TITLES.get(port, str(port))
+
+
+def is_open_port(node: NetworkNode, port: UnitPort | None) -> bool:
+    """True, если патрубок открытый и воздуховоды на плане к нему не подключаются."""
+    if port is None:
+        return False
+    if node.node_type == NodeType.RADIAL_FAN:
+        return False  # у «улитки» оба порта (Всас и Выброс ↑) допускают подключение воздуховода
+    return port in OPEN_PORTS
+
+
 def box_size(node: NetworkNode) -> tuple[float, float]:
-    """(ширина, высота) бокса в мм; если в узле не задано, берутся размеры по умолчанию."""
+    """(ширина по X, высота по Y) бокса в мм; у «улитки» при повороте на 90°/270° меняются местами."""
     dw, dh = default_box_size_mm(node.node_type)
     w = float(node.width_mm) if node.width_mm and node.width_mm > 0 else float(dw)
     h = float(node.height_mm) if node.height_mm and node.height_mm > 0 else float(dh)
+    if node.node_type == NodeType.RADIAL_FAN and radial_quarter_turns(node) % 2 == 1:
+        return (h, w)
     return (w, h)
 
 
@@ -49,14 +78,38 @@ def port_offset_mm(height_mm: float) -> float:
 
 
 def box_ports(node: NetworkNode) -> dict[UnitPort, tuple[Point, Point]]:
-    """Патрубки установки: порт -> (точка на краю бокса, наружная нормаль)."""
-    if node.node_type not in UNIT_NODE_TYPES:
+    """Патрубки оборудования: порт -> (точка на краю бокса, наружная нормаль)."""
+    if node.node_type not in PORTED_BOX_TYPES:
         return {}
-    x0, _y0, x1, _y1 = box_rect(node)
+    x0, y0, x1, y1 = box_rect(node)
     _w, h = box_size(node)
-    cy = node.y_mm
+    cx, cy = node.x_mm, node.y_mm
     left = (-1.0, 0.0)
     right = (1.0, 0.0)
+    top = (0.0, -1.0)
+    bottom = (0.0, 1.0)
+    if node.node_type == NodeType.RADIAL_FAN:
+        q = radial_quarter_turns(node)
+        if q == 0:  # 0°: всас слева, выброс ↑ справа
+            return {
+                UnitPort.EXHAUST: ((x0, cy), left),
+                UnitPort.DISCHARGE: ((x1, cy), right),
+            }
+        if q == 1:  # 90°: всас сверху, выброс ↑ снизу
+            return {
+                UnitPort.EXHAUST: ((cx, y0), top),
+                UnitPort.DISCHARGE: ((cx, y1), bottom),
+            }
+        if q == 2:  # 180°: всас справа, выброс ↑ слева
+            return {
+                UnitPort.EXHAUST: ((x1, cy), right),
+                UnitPort.DISCHARGE: ((x0, cy), left),
+            }
+        # 270°: всас снизу, выброс ↑ сверху
+        return {
+            UnitPort.EXHAUST: ((cx, y1), bottom),
+            UnitPort.DISCHARGE: ((cx, y0), top),
+        }
     if node.node_type == NodeType.ERV:
         off = port_offset_mm(h)
         return {
@@ -136,7 +189,7 @@ def _clip_to_rect(node: NetworkNode, other: Point) -> Point:
 
 def attach_point(node: NetworkNode, other: Point, port: UnitPort | None) -> Point:
     """Где труба фактически касается бокса (на его краю)."""
-    if node.node_type in UNIT_NODE_TYPES and port is not None:
+    if node.node_type in PORTED_BOX_TYPES and port is not None:
         p = box_ports(node).get(port)
         if p is not None:
             return p[0]
@@ -159,3 +212,96 @@ def segment_end_points(
     a2 = attach_point(start_node, b, start_port) if start_node.node_type in BOX_NODE_TYPES else a
     b2 = attach_point(end_node, a, end_port) if end_node.node_type in BOX_NODE_TYPES else b
     return (a2, b2)
+
+
+def radial_fan_plan_primitives(
+    node: NetworkNode,
+    local_coords: bool = False,
+) -> tuple[list[tuple[Point, Point]], list[tuple[Point, float]], list[list[Point]]]:
+    """Векторное обозначение радиального вентилятора («улитки» с выбросом вверх ↑) в плане.
+
+    Возвращает `(lines, circles, filled_polygons)` либо в мировых координатах (мм),
+    либо в локальных относительно центра узла (`local_coords=True`).
+    """
+    ox = 0.0 if local_coords else node.x_mm
+    oy = 0.0 if local_coords else node.y_mm
+    # Продольный размер вдоль оси Всас -> Выброс ↑ и поперечный размер
+    dw, dh = default_box_size_mm(NodeType.RADIAL_FAN)
+    len_u = float(node.width_mm) if node.width_mm and node.width_mm > 0 else float(dw)
+    wid_v = float(node.height_mm) if node.height_mm and node.height_mm > 0 else float(dh)
+
+    q = radial_quarter_turns(node)
+    if q == 0:
+        ux, uy = (1.0, 0.0)
+    elif q == 1:
+        ux, uy = (0.0, 1.0)
+    elif q == 2:
+        ux, uy = (-1.0, 0.0)
+    else:
+        ux, uy = (0.0, -1.0)
+    vx, vy = (-uy, ux)
+
+    def to_xy(u: float, v: float) -> Point:
+        return (ox + u * ux + v * vx, oy + u * uy + v * vy)
+
+    lines: list[tuple[Point, Point]] = []
+    circles: list[tuple[Point, float]] = []
+    polygons: list[list[Point]] = []
+
+    # 1. Спиральный корпус «улитки» (круг улитки + всасывающее очко рабочего колеса)
+    uc = -len_u * 0.06
+    vc = -wid_v * 0.07
+    r_vol = min(len_u, wid_v) * 0.26
+    r_eye = r_vol * 0.42
+    c_vol = to_xy(uc, vc)
+    circles.append((c_vol, r_vol))
+    circles.append((c_vol, r_eye))
+
+    # 2. Ось всаса от входного патрубка (-len_u/2, 0) к колесу + стрелка входа
+    lines.append((to_xy(-len_u / 2.0, 0.0), to_xy(uc - r_eye, 0.0)))
+    arr = max(26.0, min(len_u, wid_v) * 0.065)
+    au = -len_u * 0.28
+    polygons.append([to_xy(au + arr * 0.6, 0.0), to_xy(au - arr * 0.6, -arr * 0.48), to_xy(au - arr * 0.6, arr * 0.48)])
+
+    # 3. Электродвигатель сбоку улитки + вал
+    m_u0, m_u1 = uc - r_vol * 0.52, uc + r_vol * 0.52
+    m_v0 = vc + r_vol + wid_v * 0.04
+    m_v1 = min(wid_v * 0.44, m_v0 + wid_v * 0.16)
+    lines.append((to_xy(uc, vc + r_vol), to_xy(uc, m_v0)))
+    for p1, p2 in (
+        ((m_u0, m_v0), (m_u1, m_v0)),
+        ((m_u1, m_v0), (m_u1, m_v1)),
+        ((m_u1, m_v1), (m_u0, m_v1)),
+        ((m_u0, m_v1), (m_u0, m_v0)),
+    ):
+        lines.append((to_xy(*p1), to_xy(*p2)))
+
+    # 4. Плоский прямоугольный нагнетательный раструб сверху (выброс вверх ↑) + знак стояка ГОСТ (⊙)
+    f_u0, f_u1 = len_u * 0.14, len_u * 0.38
+    f_v0, f_v1 = -wid_v * 0.23, wid_v * 0.15
+    for p1, p2 in (
+        ((f_u0, f_v0), (f_u1, f_v0)),
+        ((f_u1, f_v0), (f_u1, f_v1)),
+        ((f_u1, f_v1), (f_u0, f_v1)),
+        ((f_u0, f_v1), (f_u0, f_v0)),
+    ):
+        lines.append((to_xy(*p1), to_xy(*p2)))
+    # Касательные стенки перехода от улитки к верхнему плоскому фланцу
+    lines.append((to_xy(uc + r_vol * 0.55, vc - r_vol * 0.82), to_xy(f_u0, f_v0)))
+    lines.append((to_xy(uc + r_vol * 0.85, vc + r_vol * 0.52), to_xy(f_u0, f_v1)))
+    # Линия к порту выброса на краю бокса
+    lines.append((to_xy(f_u1, 0.0), to_xy(len_u / 2.0, 0.0)))
+
+    # Знак вертикального стояка вверх (кружок + заполненная точка в центре по ГОСТ 21.205)
+    f_uc = (f_u0 + f_u1) / 2.0
+    f_vc = (f_v0 + f_v1) / 2.0
+    r_up = min(f_u1 - f_u0, f_v1 - f_v0) * 0.34
+    circles.append((to_xy(f_uc, f_vc), r_up))
+    dot_r = max(12.0, r_up * 0.36)
+    polygons.append(
+        [
+            to_xy(f_uc + dot_r * math.cos(k * math.pi / 4.0), f_vc + dot_r * math.sin(k * math.pi / 4.0))
+            for k in range(8)
+        ]
+    )
+    return (lines, circles, polygons)

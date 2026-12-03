@@ -31,9 +31,11 @@ from hvac_cad.domain.arktos_data import (
 from hvac_cad.domain.catalog_models import SilencerCatalogItem, TerminalCatalogItem
 from hvac_cad.domain.enums import (
     BOX_NODE_TYPES,
+    PORTED_BOX_TYPES,
     UNIT_NODE_TYPES,
     DuctRenderMode,
     DuctShape,
+    FanType,
     FittingKind,
     NodeType,
     SystemType,
@@ -47,6 +49,7 @@ from hvac_cad.domain.project_models import (
     UnderlayPlan,
     VentSystem,
     apply_box_defaults,
+    default_radial_flange_for_diameter,
 )
 from hvac_cad.export.callouts import (
     box_obstacle_rects,
@@ -57,15 +60,16 @@ from hvac_cad.export.callouts import (
 )
 from hvac_cad.gui.scene.box_geometry import (
     BOX_TITLES,
-    OPEN_PORTS,
     PORT_TITLES,
     attach_point,
     box_ports,
     box_rect,
     box_size,
     collector_attach,
+    is_open_port,
     nearest_port,
     point_in_box,
+    port_title,
     segment_end_points,
 )
 from hvac_cad.gui.scene.geometry import (
@@ -254,6 +258,8 @@ class PlanScene(QGraphicsScene):
         а при повторном нажатии восстановить все сноски ГОСТ и подписи."""
         self.hide_all_labels = bool(hidden)
         self.show_callouts = not self.hide_all_labels
+        for nit in self._node_items.values():
+            nit._text.setVisible(not self.hide_all_labels)
         self._refresh_callouts()
         self.update()
         for v in self.views():
@@ -325,8 +331,10 @@ class PlanScene(QGraphicsScene):
             self.incident_ducts(None)
             index = self._incident_index or {}
         roots = [
-            nid for nid, it in self._node_items.items()
-            if it.node.node_type == NodeType.FAN or it.node.node_type in UNIT_NODE_TYPES
+            nid
+            for nid, it in self._node_items.items()
+            if it.node.node_type in (NodeType.FAN, NodeType.RADIAL_FAN)
+            or it.node.node_type in UNIT_NODE_TYPES
         ]
         out: dict[int, int] = {}
         visited: set[int] = set(roots)
@@ -389,7 +397,19 @@ class PlanScene(QGraphicsScene):
         воздух идёт по ходу трубы: от её начала к концу."""
         for nid in roots:
             nit = self._node_items.get(nid)
-            if nit is None or nit.node.node_type != NodeType.FAN:
+            if nit is None:
+                continue
+            if nit.node.node_type == NodeType.RADIAL_FAN:
+                for d_it in index.get(nid, []):
+                    seg = d_it.segment
+                    p_on_fan = seg.start_port if seg.start_node_id == nid else seg.end_port
+                    if p_on_fan == UnitPort.DISCHARGE:
+                        dis_ids, _ = self._fan_side_info(nid, d_it, index)
+                        for sid in dis_ids:
+                            if sid in out:
+                                out[sid] = -out[sid]
+                continue
+            if nit.node.node_type != NodeType.FAN:
                 continue
             ducts = index.get(nid, [])
             if len(ducts) != 2:
@@ -1345,6 +1365,90 @@ class PlanScene(QGraphicsScene):
             f"Поставлен переход Ø{d_old}/Ø{d_new}. Диаметр дальше можно изменить в «Свойствах»."
         )
         return True
+
+    def _drop_rect_round_reducer(self, pos: QPointF) -> bool:
+        """Поставить переход «плоская ↔ круглая труба» на воздуховод (прямоугольный -> круглый или наоборот)."""
+        px, py = pos.x(), pos.y()
+        d_item = self._duct_under_point(px, py)
+        if d_item is None:
+            self.status_hint.emit("Переход «плоская ↔ круглая труба» нужно перетащить прямо на воздуховод.")
+            return False
+        old = d_item.segment
+        sys_obj = self._systems_by_id.get(old.system_id)
+        if sys_obj is None or sys_obj.id is None:
+            return False
+        (ax, ay), (bx, by) = d_item.end_points()
+        length = math.hypot(bx - ax, by - ay)
+        if length < 1.0:
+            return False
+        ux, uy = (bx - ax) / length, (by - ay) / length
+        w_cur = old.plan_width_mm
+        rlen = 200.0
+        s_min = self._end_margin_mm(d_item.start_node, w_cur) + rlen / 2.0
+        s_max = length - self._end_margin_mm(d_item.end_node, w_cur) - rlen / 2.0
+        if s_max < s_min:
+            self.status_hint.emit(
+                f"Участок слишком короткий для перехода прям.↔кругл.: нужно не менее {s_min + (length - s_max):.0f} мм, "
+                f"а есть {length:.0f} мм."
+            )
+            return False
+        s_c = round(((px - ax) * ux + (py - ay) * uy) / 10.0) * 10.0
+        s_c = max(s_min, min(s_max, s_c))
+        cx = round(ax + ux * s_c, 2)
+        cy = round(ay + uy * s_c, 2)
+        if self._split_blocked(d_item, (cx, cy)):
+            self.status_hint.emit(
+                "Здесь нельзя поставить переход: рядом глушитель, другой переход или оборудование."
+            )
+            return False
+
+        downstream_is_end = self.flow_sign(old) >= 0
+        color = sys_obj.color_hex
+        old_lbl = old.section_label
+        if old.is_rect:
+            # Подбираем ближайший стандартный круглый диаметр по эквивалентной площади
+            eq_d = old.area_equivalent_diameter_mm
+            d_target = min((int(d) for d in STANDARD_ROUND_DIAMETERS_MM), key=lambda d: abs(d - eq_d))
+            node = self._create_reducer_node(old.system_id, (cx, cy), int(old.rect_width_mm), d_target, color)
+            item_a, item_b = self._split_duct_at_node(d_item, node, (cx, cy), color)
+            target = item_b if downstream_is_end else item_a
+            if target is not None:
+                target.segment.duct_shape = DuctShape.ROUND
+                target.segment.rect_width_mm = 0
+                target.segment.rect_height_mm = 0
+                target.segment.diameter_mm = d_target
+                if self.on_create_segment:
+                    self.on_create_segment(target.segment)
+                self.sync_segment_section_reducers(target)
+                new_lbl = f"Ø{d_target}"
+            else:
+                new_lbl = f"Ø{d_target}"
+        else:
+            # Из круглой трубы -> в плоскую прямоугольную трубу A×B
+            rw, rh = default_radial_flange_for_diameter(int(old.diameter_mm))
+            node = self._create_reducer_node(old.system_id, (cx, cy), int(old.diameter_mm), rw, color)
+            item_a, item_b = self._split_duct_at_node(d_item, node, (cx, cy), color)
+            target = item_b if downstream_is_end else item_a
+            if target is not None:
+                target.segment.duct_shape = DuctShape.RECT
+                target.segment.rect_width_mm = rw
+                target.segment.rect_height_mm = rh
+                target.segment.diameter_mm = max(50, round(target.segment.hydraulic_diameter_mm))
+                if self.on_create_segment:
+                    self.on_create_segment(target.segment)
+                self.sync_segment_section_reducers(target)
+            new_lbl = f"{rw}×{rh}"
+
+        self._invalidate_topology()
+        nit = self._node_items.get(node.id) if node.id is not None else None
+        if nit is not None:
+            nit.refresh_label()
+        self._refresh_callouts()
+        self.network_changed.emit()
+        self.status_hint.emit(
+            f"Поставлен переход {old_lbl} → {new_lbl}. Точные размеры сечения можно изменить в «Свойствах»."
+        )
+        return True
     # ------------------------------------------------------------------ вентилятор на трубе
     def _drop_inline_fan(self, fan, d_item: DuctGraphicsItem, pos: QPointF) -> bool:
         """Поставить вентилятор посреди трубы (труба режется). Прежний вентилятор системы снимается."""
@@ -1986,7 +2090,7 @@ class PlanScene(QGraphicsScene):
         """Есть ли в системе вентилятор или установка (корень сети)."""
         for it in self._node_items.values():
             n = it.node
-            if n.node_type == NodeType.FAN and n.system_id == system_id:
+            if n.node_type in (NodeType.FAN, NodeType.RADIAL_FAN) and n.system_id == system_id:
                 return True
             if n.node_type in UNIT_NODE_TYPES and system_id in (n.system_id, n.exhaust_system_id):
                 return True
@@ -2000,8 +2104,20 @@ class PlanScene(QGraphicsScene):
             return ""
         if port is None:
             return "Не удалось определить патрубок."
-        if port in OPEN_PORTS:
+        if is_open_port(box, port):
             return f"«{PORT_TITLES[port]}» — открытый патрубок: трубы к нему не подключаются."
+        if box.node_type == NodeType.RADIAL_FAN:
+            if box.system_id != sys_obj.id:
+                return (
+                    f"Эта «улитка» принадлежит системе #{box.system_id}. "
+                    "Выберите соответствующую вытяжную систему на панели."
+                )
+            for d_it in self.incident_ducts(box.id):
+                s = d_it.segment
+                p_used = s.start_port if s.start_node_id == box.id else s.end_port
+                if p_used == port:
+                    return f"К патрубку «{port_title(box, port)}» уже подключён воздуховод."
+            return ""
         want_id = box.exhaust_system_id if port == UnitPort.EXHAUST else box.system_id
         if sys_obj.id != want_id:
             if port == UnitPort.EXHAUST:
@@ -2015,7 +2131,7 @@ class PlanScene(QGraphicsScene):
         if start is not None and start.node_type in BOX_NODE_TYPES:
             return _Target(x, y, error="Оборудование нельзя соединять напрямую: сначала поставьте точку трассы.")
         port: UnitPort | None = None
-        if box.node_type in UNIT_NODE_TYPES:
+        if box.node_type in PORTED_BOX_TYPES:
             port, _dist = nearest_port(box, x, y)
         err = self._box_system_error(box, sys_obj, port)
         if err:
@@ -2245,14 +2361,173 @@ class PlanScene(QGraphicsScene):
             )
         self.network_changed.emit()
         return True
+
+    def _drop_radial_fan(
+        self,
+        catalog_id: int,
+        x_mm: float,
+        y_mm: float,
+        raw_pos: QPointF | None = None,
+    ) -> bool:
+        """Поставить центробежный радиальный вытяжной вентилятор («улитка», выброс вверх ↑)."""
+        exh = self._active_system_for_type(SystemType.EXHAUST) or self._active_system_for_type(self.active_drop_system)
+        if exh is None or exh.id is None:
+            self.status_hint.emit("Для вытяжной «улитка» нужна вытяжная система (В1, В2…).")
+            return False
+
+        fan = self.catalog_repo.get_fan(catalog_id) if (self.catalog_repo and catalog_id > 0) else None
+        count = sum(1 for it in self._node_items.values() if it.node.node_type == NodeType.RADIAL_FAN) + 1
+
+        def _configure_radial_node(target: NetworkNode) -> None:
+            apply_box_defaults(target)
+            if fan is not None:
+                target.fan_catalog_id = fan.id
+                d_in = max(100, int(fan.connection_diameter_mm))
+                fw, fh = default_radial_flange_for_diameter(d_in)
+                target.inlet_shape = DuctShape.ROUND
+                target.inlet_diameter_mm = d_in
+                target.inlet_width_mm = fw
+                target.inlet_height_mm = fh
+                target.outlet_shape = DuctShape.RECT
+                target.outlet_diameter_mm = d_in
+                target.outlet_width_mm = fw
+                target.outlet_height_mm = fh
+                target.stack_diameter_mm = d_in
+                if fan.nominal_flow_m3h > 0:
+                    target.flow_m3h = float(fan.nominal_flow_m3h)
+                target.label = f"ВР{count} ({fan.model_name.split('(')[0].strip()})"
+            else:
+                target.label = f"ВР{count}"
+
+        # Если перетащили прямо на свободный конец вытяжного воздуховода — разворачиваем всасом к трубе и стыкуем!
+        if raw_pos is not None:
+            rx, ry = raw_pos.x(), raw_pos.y()
+            best_open: NetworkNode | None = None
+            best_d = 380.0
+            for it in self._node_items.values():
+                cand = it.node
+                cand_sys = self._systems_by_id.get(cand.system_id)
+                if (
+                    cand_sys is not None
+                    and cand_sys.system_type == SystemType.EXHAUST
+                    and cand.node_type == NodeType.OPEN_END
+                    and len(self.incident_ducts(cand.id)) == 1
+                ):
+                    dist = math.hypot(cand.x_mm - rx, cand.y_mm - ry)
+                    if dist <= best_d:
+                        best_d = dist
+                        best_open = cand
+            if best_open is not None:
+                owner_sys = self._systems_by_id.get(best_open.system_id) or exh
+                d_item = self.incident_ducts(best_open.id)[0]
+                a, b = d_item.end_points()
+                prev_pt = a if d_item.end_node.id == best_open.id else b
+                end_pt = (best_open.x_mm, best_open.y_mm)
+                dx, dy = end_pt[0] - prev_pt[0], end_pt[1] - prev_pt[1]
+                if abs(dx) >= abs(dy) and abs(dx) > 1.0:
+                    rot_deg = 0.0 if dx > 0 else 180.0
+                    ux, uy = (1.0, 0.0) if dx > 0 else (-1.0, 0.0)
+                elif abs(dy) > 1.0:
+                    rot_deg = 90.0 if dy > 0 else 270.0
+                    ux, uy = (0.0, 1.0) if dy > 0 else (0.0, -1.0)
+                else:
+                    rot_deg = 0.0
+                    ux, uy = (1.0, 0.0)
+
+                probe = NetworkNode(
+                    system_id=owner_sys.id or exh.id,
+                    node_type=NodeType.RADIAL_FAN,
+                    rotation_deg=rot_deg,
+                )
+                _configure_radial_node(probe)
+                if fan is None:
+                    if d_item.segment.is_rect:
+                        probe.inlet_shape = DuctShape.RECT
+                        probe.inlet_width_mm = int(d_item.segment.rect_width_mm)
+                        probe.inlet_height_mm = int(d_item.segment.rect_height_mm)
+                        d_eq = max(100, round(d_item.segment.area_equivalent_diameter_mm))
+                        d_std = min((int(d) for d in STANDARD_ROUND_DIAMETERS_MM), key=lambda d: abs(d - d_eq))
+                        probe.stack_diameter_mm = d_std
+                        fw, fh = default_radial_flange_for_diameter(d_std)
+                        probe.outlet_width_mm, probe.outlet_height_mm = fw, fh
+                    else:
+                        d_seg = int(d_item.segment.diameter_mm)
+                        probe.inlet_diameter_mm = d_seg
+                        probe.stack_diameter_mm = d_seg
+                        fw, fh = default_radial_flange_for_diameter(d_seg)
+                        probe.outlet_width_mm, probe.outlet_height_mm = fw, fh
+
+                bw, bh = box_size(probe)
+                shift = bw / 2.0 if abs(ux) > 0.5 else bh / 2.0
+                probe.x_mm = round(end_pt[0] + ux * shift, 2)
+                probe.y_mm = round(end_pt[1] + uy * shift, 2)
+                if not self._box_placement_error(probe, best_open.id, d_item.segment.id):
+                    best_open.node_type = NodeType.RADIAL_FAN
+                    best_open.x_mm = probe.x_mm
+                    best_open.y_mm = probe.y_mm
+                    best_open.rotation_deg = probe.rotation_deg
+                    best_open.fan_catalog_id = probe.fan_catalog_id
+                    best_open.width_mm = probe.width_mm
+                    best_open.height_mm = probe.height_mm
+                    best_open.inlet_shape = probe.inlet_shape
+                    best_open.inlet_diameter_mm = probe.inlet_diameter_mm
+                    best_open.inlet_width_mm = probe.inlet_width_mm
+                    best_open.inlet_height_mm = probe.inlet_height_mm
+                    best_open.outlet_shape = probe.outlet_shape
+                    best_open.outlet_diameter_mm = probe.outlet_diameter_mm
+                    best_open.outlet_width_mm = probe.outlet_width_mm
+                    best_open.outlet_height_mm = probe.outlet_height_mm
+                    best_open.vertical_rise_mm = probe.vertical_rise_mm
+                    best_open.stack_diameter_mm = probe.stack_diameter_mm
+                    best_open.discharge_cap = probe.discharge_cap
+                    best_open.flex_inlet = probe.flex_inlet
+                    best_open.flex_outlet = probe.flex_outlet
+                    if probe.flow_m3h > 0:
+                        best_open.flow_m3h = probe.flow_m3h
+                    best_open.label = probe.label
+                    if d_item.segment.start_node_id == best_open.id:
+                        d_item.segment.start_port = UnitPort.EXHAUST
+                    else:
+                        d_item.segment.end_port = UnitPort.EXHAUST
+                    self._save_node(best_open)
+                    if self.on_create_segment:
+                        self.on_create_segment(d_item.segment)
+                    self._rebuild_node_item(best_open)
+                    d_item.update_geometry()
+                    self.refresh_box_attachments(best_open)
+                    self.status_hint.emit(
+                        f"Подключена «улитка» {best_open.label}: всас {best_open.inlet_section_label}, "
+                        f"выброс вверх ↑ {best_open.outlet_section_label} → Ø{best_open.stack_diameter_mm} "
+                        f"(H={best_open.vertical_rise_mm / 1000.0:g} м)."
+                    )
+                    return True
+
+        node = NetworkNode(system_id=exh.id, node_type=NodeType.RADIAL_FAN, x_mm=x_mm, y_mm=y_mm)
+        _configure_radial_node(node)
+        err = self._box_placement_error(node)
+        if err:
+            self.status_hint.emit(err)
+            return False
+        if self.on_create_node:
+            self.on_create_node(node)
+        self._add_node_item(node, exh.color_hex)
+        self.status_hint.emit(
+            f"Размещена вытяжная «улитка» {node.label}: всас {node.inlet_section_label}, "
+            f"выброс вверх ↑ {node.outlet_section_label} → стояк Ø{node.stack_diameter_mm} "
+            f"(или потяните трассу от порта «Выброс ↑»)."
+        )
+        self.network_changed.emit()
+        return True
+
     def refresh_box_attachments(self, node: NetworkNode) -> None:
-        """Размеры бокса изменились: пересчитать длины подходящих труб и перерисовать."""
+        """Размеры или поворот бокса изменились: пересчитать длины подходящих труб и перерисовать."""
         if node.id is None:
             return
         for d in list(self._duct_items.values()):
             seg = d.segment
             if seg.start_node_id != node.id and seg.end_node_id != node.id:
                 continue
+            d.update_geometry()
             new_len = round(max(self._seg_length_mm(seg, d.start_node, d.end_node), 10.0), 1)
             if abs(new_len - seg.length_mm) > 0.05:
                 seg.length_mm = new_len
@@ -2986,8 +3261,20 @@ class PlanScene(QGraphicsScene):
             else:
                 event.ignore()
             return
+        if category == "rect_round_reducer":
+            if self._drop_rect_round_reducer(event.scenePos()):
+                event.acceptProposedAction()
+            else:
+                event.ignore()
+            return
         pos = event.scenePos()
         x_mm, y_mm = snap_to_grid(pos.x(), pos.y(), self.grid_step_mm) if self.snap_grid_enabled else (pos.x(), pos.y())
+        if category == "radial_fan":
+            if self._drop_radial_fan(catalog_id, x_mm, y_mm, raw_pos=pos):
+                event.acceptProposedAction()
+            else:
+                event.ignore()
+            return
         if category in ("collector", "umbrella", "erv", "supply_unit"):
             if self._drop_box(str(category), x_mm, y_mm, bool(payload.get("heater", False)), raw_pos=pos):
                 event.acceptProposedAction()
@@ -3061,6 +3348,12 @@ class PlanScene(QGraphicsScene):
         if category == "fan":
             fan = self.catalog_repo.get_fan(catalog_id)
             if fan is None:
+                return
+            if fan.fan_type == FanType.RADIAL:
+                if self._drop_radial_fan(catalog_id, x_mm, y_mm, raw_pos=pos):
+                    event.acceptProposedAction()
+                else:
+                    event.ignore()
                 return
             # Отпустили на трубу: вентилятор встаёт посреди трубы
             hit_duct = self._duct_under_point(pos.x(), pos.y())

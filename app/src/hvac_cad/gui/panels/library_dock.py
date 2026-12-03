@@ -173,6 +173,23 @@ class LibraryDock(QDockWidget):
             else:
                 cat_valve.addChild(item)
 
+        # Универсальный центробежный радиальный вентилятор («улитка» с выбросом вверх ↑)
+        radial_generic_item = QTreeWidgetItem(["★ Вентилятор радиальный вытяжной (улитка, выброс вверх ↑)"])
+        radial_generic_item.setToolTip(
+            0,
+            "Перетащите на план или прямо на свободный конец вытяжного воздуховода.\n"
+            "• По умолчанию выброс идёт вертикально вверх через переход с плоского фланца A×B на круглую трубу ØD.\n"
+            "• При необходимости от патрубка «Выброс ↑» можно потянуть трассу и по плану.\n"
+            "• Все размеры всаса, плоского выброса, поворота корпуса (0°/90°/180°/270°), стояка и гибких вставок "
+            "настраиваются в «Свойствах».",
+        )
+        radial_generic_item.setData(
+            0,
+            Qt.ItemDataRole.UserRole,
+            {"category": "radial_fan", "catalog_id": 0},
+        )
+        cat_fan.addChild(radial_generic_item)
+
         for fan in self.catalog_repo.list_fans():
             text = (
                 f"{fan.model_name} (Ø{fan.connection_diameter_mm}, "
@@ -241,6 +258,12 @@ class LibraryDock(QDockWidget):
                 "Перетащите на трубу: диаметр после перехода по ходу воздуха станет "
                 "следующим меньшим; потом его можно изменить в «Свойствах».",
                 {"category": "reducer", "catalog_id": 0},
+            ),
+            (
+                "Переход плоская ↔ круглая труба (A×B ↔ ØD)",
+                "Перетащите на плоский (прямоугольный) или круглый воздуховод: труба разделится "
+                "переходом прям.↔кругл., а точные размеры можно задать в «Свойствах».",
+                {"category": "rect_round_reducer", "catalog_id": 0},
             ),
         )
         for title, tip, payload in fittings:
