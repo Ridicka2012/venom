@@ -362,7 +362,6 @@ def test_gui_radial_fan_snap_rotation_properties_and_rect_round_reducer() -> Non
     from PySide6.QtWidgets import QApplication
 
     from hvac_cad.gui.main_window import MainWindow
-    from hvac_cad.gui.scene.plan_scene import ToolMode
 
     app = QApplication.instance() or QApplication([])
     assert app is not None
@@ -385,13 +384,19 @@ def test_gui_radial_fan_snap_rotation_properties_and_rect_round_reducer() -> Non
         assert found_radial
         assert found_rect_round
 
-        # 2. Draw an exhaust duct Ø200 and snap a radial scroll fan right onto its open end
+        # 2. Build an exhaust duct Ø200 and snap a radial scroll fan right onto its open end
         sc = win.scene
-        sc.active_diameter_mm = 200
-        sc.set_tool_mode(ToolMode.DRAW_EXHAUST)
-        sc._handle_draw_click(0.0, 0.0)
-        sc._handle_draw_click(4000.0, 0.0)
-        sc.set_tool_mode(ToolMode.SELECT)
+        exh = sc._active_system_for_type(SystemType.EXHAUST)
+        assert exh is not None and exh.id is not None
+        n1 = NetworkNode(system_id=exh.id, node_type=NodeType.OPEN_END, x_mm=0.0, y_mm=0.0, label="ВРШ1")
+        n2 = NetworkNode(system_id=exh.id, node_type=NodeType.OPEN_END, x_mm=4000.0, y_mm=0.0)
+        win._persist_node(n1)
+        win._persist_node(n2)
+        sc._add_node_item(n1, exh.color_hex)
+        sc._add_node_item(n2, exh.color_hex)
+        seg = DuctSegment(system_id=exh.id, start_node_id=n1.id or 0, end_node_id=n2.id or 0, diameter_mm=200, length_mm=4000.0)
+        win._persist_segment(seg)
+        sc._add_duct_item(seg, n1, n2, exh.color_hex)
 
         assert sc._drop_radial_fan(0, 4000.0, 0.0, raw_pos=QPointF(4000.0, 0.0))
         rf_items = [it for it in sc._node_items.values() if it.node.node_type == NodeType.RADIAL_FAN]
